@@ -1,5 +1,5 @@
 from typing import Callable, Any
-from log import logger
+from agent_framework.log import logger
 
 class Context:
     def __init__(self):
@@ -36,7 +36,7 @@ class Context:
             try:
                 await handle(payload)
             except Exception:
-                log.error(f"Error in event handler for {event}: {handle}", exc_info=True)
+                logger.exception(f"Error in event handler for {event}: {handle}")
 
     def effect(self,disposer_fn:Callable):
         if self._disposed:
