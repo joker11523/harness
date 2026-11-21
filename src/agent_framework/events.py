@@ -57,7 +57,7 @@ class ToolCall(_EventBase):
     args: dict
 
 
-class ToolResult(_EventBase):
+class ToolResultEvent(_EventBase):
     """工具执行结果。is_error 标记失败，失败结果也要入日志（不丢事实）。"""
 
     type: Literal["tool/result"] = "tool/result"
@@ -95,7 +95,7 @@ SessionEvent = Annotated[
         UserMessage,
         AssistantMessage,
         ToolCall,
-        ToolResult,
+        ToolResultEvent,
         StepStart,
         StepEnd,
         TurnEnd,
@@ -113,7 +113,7 @@ __all__ = [
     "UserMessage",
     "AssistantMessage",
     "ToolCall",
-    "ToolResult",
+    "ToolResultEvent",
     "StepStart",
     "StepEnd",
     "TurnEnd",

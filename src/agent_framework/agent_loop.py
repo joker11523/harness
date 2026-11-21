@@ -1,0 +1,220 @@
+"""agent-loop：turn / step 驱动核心。
+
+一次 ``run_turn`` = 一轮对话：
+  用户输入进入 → 反复 step（模型请求 + 它触发的工具执行）→ 返回最终文本
+
+三条不变量：
+1. 事件先落 SessionLog 再干活（崩溃也留证据）。
+2. messages 每次从日志投影重建（模型可见 ⟺ 已记录）。
+3. llm / tools / system_prompt 全部从 ctx service 现取（无特权内核）。
+"""
+from __future__ import annotations
+
+import json
+import time
+
+from agent_framework.events import (
+    AssistantMessage,
+    StepEnd,
+    StepStart,
+    ToolCall,
+    ToolResultEvent,
+    TurnEnd,
+    TurnStart,
+    UserMessage,
+)
+from agent_framework.llm.base import LLMRequest, ToolCallChunk
+from agent_framework.session_log import SessionLog
+from agent_framework.tools import ToolRegistry, ToolResult
+
+# ToolResultEvent.result 允许的类型（超出范围的值先转成字符串再入日志）
+_JSON_SCALARS = (str, dict, list, int, float, bool)
+
+
+class Agent:
+    """turn 的操作员：只存 ctx 与 session_log，其他能力用时现取。"""
+
+    def __init__(self, ctx, session_log: SessionLog, max_steps: int = 20) -> None:
+        self._ctx = ctx
+        self._session_log = session_log
+        self._max_steps = max_steps
+
+    # ------------------------------------------------------------------
+    # 公开入口
+    # ------------------------------------------------------------------
+
+    async def run_turn(self, user_input: str) -> str:
+        """跑完一轮，返回本轮最后一个 step 的文本回复。"""
+        log = self._session_log
+        sid = log.session_id
+        turn_id = f"t{int(time.time() * 1000)}"
+
+        log.append(TurnStart(session_id=sid, turn_id=turn_id))
+        log.append(UserMessage(session_id=sid, content=user_input))
+        await self._ctx.emit("turn/started", {"turn_id": turn_id})
+
+        final_text = ""
+        try:
+            for step_no in range(1, self._max_steps + 1):
+                step_id = f"{turn_id}-s{step_no}"
+                log.append(StepStart(session_id=sid, step_id=step_id))
+
+                text, had_tools = await self._run_step()
+                if text:
+                    final_text = text
+
+                log.append(StepEnd(session_id=sid, step_id=step_id))
+                if not had_tools:
+                    break
+            else:
+                raise RuntimeError(
+                    f"超过最大步数 {self._max_steps}，疑似模型陷入工具调用循环"
+                )
+        finally:
+            log.append(TurnEnd(session_id=sid, turn_id=turn_id))
+            await self._ctx.emit("turn/finished", {"turn_id": turn_id})
+
+        return final_text
+
+    # ------------------------------------------------------------------
+    # 投影：events → OpenAI messages（纯函数，replay 后可复用）
+    # ------------------------------------------------------------------
+
+    def project_messages(self) -> list[dict]:
+        messages: list[dict] = [
+            {"role": "system", "content": self._ctx.get_service("system_prompt").build()}
+        ]
+        events = self._session_log.events()
+        n = len(events)
+        i = 0
+        while i < n:
+            event = events[i]
+            if isinstance(event, UserMessage):
+                messages.append({"role": "user", "content": event.content})
+                i += 1
+            elif isinstance(event, AssistantMessage):
+                # 紧跟其后的 tool/call 组并入同一条 assistant 消息
+                calls = []
+                j = i + 1
+                while j < n and isinstance(events[j], ToolCall):
+                    calls.append(self._tool_call_wire(events[j]))
+                    j += 1
+                if calls:
+                    messages.append(
+                        {"role": "assistant", "content": event.content or None, "tool_calls": calls}
+                    )
+                    i = j
+                else:
+                    if event.content:
+                        messages.append({"role": "assistant", "content": event.content})
+                    i += 1
+            elif isinstance(event, ToolCall):
+                # 没有前置文本的独立调用组
+                calls = []
+                j = i
+                while j < n and isinstance(events[j], ToolCall):
+                    calls.append(self._tool_call_wire(events[j]))
+                    j += 1
+                messages.append({"role": "assistant", "content": None, "tool_calls": calls})
+                i = j
+            elif isinstance(event, ToolResultEvent):
+                messages.append(self._tool_result_wire(event))
+                i += 1
+            else:  # turn/step 等控制事件不进模型历史
+                i += 1
+        return messages
+
+    @staticmethod
+    def _tool_call_wire(event: ToolCall) -> dict:
+        return {
+            "id": event.call_id,
+            "type": "function",
+            "function": {
+                "name": event.tool_name,
+                "arguments": json.dumps(event.args, ensure_ascii=False),
+            },
+        }
+
+    @staticmethod
+    def _tool_result_wire(event: ToolResultEvent) -> dict:
+        value = event.result
+        content = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        return {"role": "tool", "tool_call_id": event.call_id, "content": content}
+
+    # ------------------------------------------------------------------
+    # 内部：一个 step
+    # ------------------------------------------------------------------
+
+    async def _run_step(self) -> tuple[str, bool]:
+        log = self._session_log
+        provider = self._ctx.get_service("llm")
+        registry: ToolRegistry = self._ctx.get_service("tools")
+
+        model = getattr(provider, "model_name", None)
+        if not model:
+            raise RuntimeError("LLM provider 未提供 model_name")
+
+        request = LLMRequest(
+            model=model,
+            messages=self.project_messages(),
+            tools=registry.schema() or None,
+        )
+
+        text_parts: list[str] = []
+        calls: list[ToolCallChunk] = []
+        async for chunk in provider.stream(request):
+            if chunk.type == "text":
+                text_parts.append(chunk.text)
+                await self._ctx.emit("assistant/stream", chunk)
+            elif chunk.type == "tool_call":
+                calls.append(chunk)
+
+        text = "".join(text_parts)
+        if text:
+            log.append(AssistantMessage(session_id=log.session_id, content=text))
+
+        for call in calls:
+            await self._handle_tool_call(call, registry)
+
+        return text, bool(calls)
+
+    async def _handle_tool_call(self, call: ToolCallChunk, registry: ToolRegistry) -> None:
+        log = self._session_log
+        sid = log.session_id
+
+        try:
+            args = json.loads(call.arguments) if call.arguments else {}
+            if not isinstance(args, dict):
+                raise ValueError("工具参数必须是 JSON 对象")
+            args_ok = True
+        except Exception:
+            args = {"_raw": call.arguments}
+            args_ok = False
+
+        # 先记模型的决定（决定先于执行，日志顺序也先于执行）
+        log.append(ToolCall(session_id=sid, call_id=call.id, tool_name=call.name, args=args))
+
+        if not args_ok:
+            result = ToolResult(
+                call_id=call.id,
+                name=call.name,
+                result=f"invalid arguments json: {call.arguments!r}",
+                is_error=True,
+            )
+        else:
+            result = await registry.execute_tool(call.name, call.id, args)
+
+        value = result.result
+        if value is not None and not isinstance(value, _JSON_SCALARS):
+            value = str(value)
+
+        log.append(
+            ToolResultEvent(
+                session_id=sid,
+                call_id=call.id,
+                tool_name=call.name,
+                result=value,
+                is_error=result.is_error,
+            )
+        )
+        await self._ctx.emit("tool/result", result)

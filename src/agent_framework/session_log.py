@@ -4,11 +4,16 @@ import os
 import json
 class SessionLog():
     def __init__(self, session_id: str, logdir_path: str):
+        self.session_id = session_id
         self._events: list[_EventBase] = []
         self._seq_counter = 0
         self.jsonl_path = os.path.join(logdir_path, f"{session_id}.jsonl")
         if not os.path.exists(logdir_path):
             os.makedirs(logdir_path, exist_ok=True)
+
+    def events(self) -> list[_EventBase]:
+        """返回当前内存中的事件序列（投影/查询用，返回副本防止外部误改）。"""
+        return list(self._events)
 
     def _next_seq(self):
         self._seq_counter += 1

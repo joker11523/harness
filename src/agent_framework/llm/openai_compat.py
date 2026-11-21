@@ -1,30 +1,171 @@
-from agent_framework.llm.base import LLMProvider, LLMRequest, LLMChunk
+"""OpenAI / DeepSeek 兼容协议的流式适配器实现。
+
+把一次 LLMRequest 变成 OpenAI chat/completions 的流式 HTTP 请求，
+再把 SSE 响应翻译成本框架协议的 LLMChunk（TextDelta / ToolCallChunk / Finish）。
+
+协议要点（OpenAI chat/completions, stream=true）：
+- 请求体：{model, messages, stream: true, tools?, temperature?, top_p?, max_tokens?}
+- 响应是一个 SSE 流，每行形如 ``data: {json}``，最后一行 ``data: [DONE]``
+- 每个 JSON 的增量在 choices[0].delta 里：content（文本增量）、
+  tool_calls（工具调用分片）、finish_reason（结束原因）
+- 工具调用分片规则：首个分片带 id 和 function.name，后续分片只有
+  function.arguments 的字符串片段，按 tool_calls[].index 归组累积，
+  流结束时拼成完整调用整块交付。
+"""
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from urllib.parse import urlparse
+
+import httpx
+
+from agent_framework.llm.base import Finish, LLMChunk, LLMRequest, TextDelta, ToolCallChunk
+
+_DEFAULT_TIMEOUT = httpx.Timeout(120.0, connect=10.0)
+
+
+class _ToolCallAccumulator:
+    """按 index 累积流式到达的工具调用分片，flush 时整块产出。"""
+
+    def __init__(self) -> None:
+        self._calls: dict[int, dict] = {}
+
+    def feed(self, piece: dict) -> None:
+        """喂入一个 delta.tool_calls 项（可能只含 arguments 片段）。"""
+        index = int(piece.get("index", 0))
+        slot = self._calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
+        if piece.get("id"):
+            slot["id"] = piece["id"]
+        function = piece.get("function") or {}
+        if function.get("name"):
+            slot["name"] = function["name"]
+        if function.get("arguments"):
+            slot["arguments"] += function["arguments"]
+
+    def flush(self) -> list[ToolCallChunk]:
+        """按 index 顺序产出完整的工具调用块，并清空累积状态。"""
+        calls = [
+            ToolCallChunk(id=slot["id"], name=slot["name"], arguments=slot["arguments"])
+            for _, slot in sorted(self._calls.items())
+        ]
+        self._calls.clear()
+        return calls
+
 
 class OpenAICompatProvider:
-    def __init__(self, model_name: str, base_url: str, api_key: str): ...
-        # 存字段；不在这里创建 httpx client（见 _client 说明）
+    """OpenAI / DeepSeek 兼容的 LLMProvider 实现。"""
 
-    # ---- 协议方法：实现 base.py 里的 LLMProvider.stream ----
+    def __init__(
+        self,
+        model_name: str,
+        base_url: str,
+        api_key: str,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self.model_name = model_name
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        # transport 仅供测试注入（httpx.MockTransport），业务调用不传
+        self._transport = transport
+        # 本机/内网地址必须绕过系统代理（如 Clash），否则请求被劫持导致 502
+        host = urlparse(base_url).hostname or ""
+        self._trust_env = host not in ("localhost", "127.0.0.1", "::1")
+
+    # ------------------------------------------------------------------
+    # 协议方法
+    # ------------------------------------------------------------------
+
     async def stream(self, request: LLMRequest) -> AsyncIterator[LLMChunk]:
-        """发起流式请求并把 SSE 翻译成协议 chunk。
-        细节全部下放给私有辅助方法，stream 本体只做编排。"""
+        """发起流式请求，把 SSE 翻译成协议 chunk。
 
-    # ---- 私有：构建请求 ----
-    def _build_payload(self, request: LLMRequest) -> dict:
-        """LLMRequest -> OpenAI wire 格式 dict。
-        model/messages 直传；tools 非 None 才带（exclude_none 语义）；stream: True。"""
+        失败一律上抛（fail loud）：非 2xx、无法解析的行、连接错误。
+        """
+        payload = self._build_payload(request)
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        url = f"{self.base_url}/chat/completions"
+        accumulator = _ToolCallAccumulator()
 
-    # ---- 私有：SSE 解析 ----
-    @staticmethod
-    def _sse_lines(response) -> AsyncIterator[str]:
-        """逐行喂出 SSE 的 data: 行（剥前缀、跳 [DONE] 之外的空行）。"""
+        async with httpx.AsyncClient(
+            transport=self._transport,
+            trust_env=self._trust_env,
+            timeout=_DEFAULT_TIMEOUT,
+        ) as client:
+            async with client.stream("POST", url, json=payload, headers=headers) as response:
+                if response.status_code >= 400:
+                    body = (await response.aread()).decode("utf-8", "replace")
+                    raise RuntimeError(
+                        f"LLM 请求失败 HTTP {response.status_code}: {body[:500]}"
+                    )
 
-    # ---- 私有：累积工具调用分片 ----
-    def _ToolCallAccumulator(self) -> None:
-        """内部类或闭包：按 index 累积 id/name/args 分片，
-        流结束时对每个调用整块产出 ToolCallChunk（先吐完 text，再吐 tool_call）。"""
+                async for line in self._sse_lines(response):
+                    event = json.loads(line)
+                    choices = event.get("choices") or []
+                    if not choices:
+                        continue
+                    choice = choices[0]
+                    delta = choice.get("delta") or {}
 
-    # ---- 辅助：同步快照（协议外的便捷函数，可选）----
+                    content = delta.get("content")
+                    if content:
+                        yield TextDelta(text=content)
+
+                    for piece in delta.get("tool_calls") or []:
+                        accumulator.feed(piece)
+
+                    finish_reason = choice.get("finish_reason")
+                    if finish_reason:
+                        # 先冲刷完整工具调用，再宣告结束
+                        for call in accumulator.flush():
+                            yield call
+                        yield Finish(reason=finish_reason)
+
+    # ------------------------------------------------------------------
+    # 便捷消费者（不是旁路：复用 stream 的同一条代码路径）
+    # ------------------------------------------------------------------
+
     async def request_once(self, request: LLMRequest) -> str:
-        """调 stream() 把所有 TextDelta.text 拼成完整字符串返回。
-        注意：它是 stream 的消费者，不是平行路径——复用协议，不开后门。"""
+        """把整次流式回复的文本拼成一个字符串返回（忽略工具调用）。
+
+        用途：连通性冒烟、单元测试。它内部走 stream()，
+        因此测它等于测主路径。
+        """
+        parts: list[str] = []
+        async for chunk in self.stream(request):
+            if isinstance(chunk, TextDelta):
+                parts.append(chunk.text)
+        return "".join(parts)
+
+    # ------------------------------------------------------------------
+    # 私有辅助
+    # ------------------------------------------------------------------
+
+    def _build_payload(self, request: LLMRequest) -> dict:
+        """LLMRequest -> OpenAI wire 格式，只带非 None 的可选字段。"""
+        payload: dict = {
+            "model": request.model,
+            "messages": request.messages,
+            "stream": True,
+        }
+        if request.tools:
+            payload["tools"] = request.tools
+        if request.temperature is not None:
+            payload["temperature"] = request.temperature
+        if request.top_p is not None:
+            payload["top_p"] = request.top_p
+        if request.max_tokens is not None:
+            payload["max_tokens"] = request.max_tokens
+        return payload
+
+    @staticmethod
+    async def _sse_lines(response: httpx.Response) -> AsyncIterator[str]:
+        """把 SSE 响应剥成纯 JSON 行（去掉 data: 前缀、跳过注释/空行/[DONE]）。"""
+        async for raw in response.aiter_lines():
+            line = raw.strip()
+            if not line or line.startswith(":"):
+                continue
+            if line.startswith("data:"):
+                line = line[len("data:"):].strip()
+            if line == "[DONE]":
+                return
+            yield line
