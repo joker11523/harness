@@ -1,0 +1,58 @@
+"""系统提示装配（方案 3：system prompt 也走 service）。
+
+- 通过 ``ctx.set_service("system_prompt", provider)`` 注册。
+- agent-loop 投影时调用 ``provider.build()`` 拿完整系统提示。
+- 后续 skill 插件可用 ``add_section()`` 贡献自己的说明段，
+  而不用改 agent-loop —— 这正是"插件而非改内核"的落地。
+"""
+from __future__ import annotations
+
+from typing import Callable
+
+
+class SystemPromptProvider:
+    """持有若干提示段，按注册顺序拼接。"""
+
+    def __init__(self, *sections: str) -> None:
+        self._sections: list[str] = [s for s in sections if s and s.strip()]
+        self._context: str | None = None
+
+    def add_section(self, text: str) -> Callable[[], None]:
+        """追加一段提示（空串忽略）；返回幂等 disposer 用于移除本段。
+
+        插件使用：加载时 add_section 注入说明，卸载时调用返回的 disposer。
+        """
+        if not (text and text.strip()):
+            return lambda: None
+        self._sections.append(text)
+        removed = False
+
+        def disposer() -> None:
+            nonlocal removed
+            if removed:
+                return
+            removed = True
+            try:
+                self._sections.remove(text)
+            except ValueError:
+                pass
+
+        return disposer
+
+    def set_context_section(self, text: str | None) -> None:
+        """设置/清除运行时上下文段（每轮可变的内容，如记忆召回结果）。
+
+        与固定 sections 不同：本段内容运行时按轮注入，由调用方（如记忆插件）
+        在 turn/started 时写入、在下轮覆盖或清除。
+        """
+        self._context = text if (text and text.strip()) else None
+
+    def build(self) -> str:
+        """拼成完整系统提示（段间空行分隔；运行时上下文段固定在最后）。"""
+        parts = [s.strip() for s in self._sections if s and s.strip()]
+        if self._context:
+            parts.append(self._context.strip())
+        return "\n\n".join(parts)
+
+    def __bool__(self) -> bool:
+        return bool(self._sections)
