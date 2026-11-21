@@ -51,7 +51,7 @@ class Agent:
 
         log.append(TurnStart(session_id=sid, turn_id=turn_id))
         log.append(UserMessage(session_id=sid, content=user_input))
-        await self._ctx.emit("turn/started", {"turn_id": turn_id})
+        await self._ctx.emit("turn/started", {"turn_id": turn_id, "user_input": user_input})
 
         final_text = ""
         try:
@@ -72,7 +72,10 @@ class Agent:
                 )
         finally:
             log.append(TurnEnd(session_id=sid, turn_id=turn_id))
-            await self._ctx.emit("turn/finished", {"turn_id": turn_id})
+            await self._ctx.emit(
+                "turn/finished",
+                {"turn_id": turn_id, "user_input": user_input, "final_text": final_text},
+            )
 
         return final_text
 
@@ -194,7 +197,15 @@ class Agent:
         # 先记模型的决定（决定先于执行，日志顺序也先于执行）
         log.append(ToolCall(session_id=sid, call_id=call.id, tool_name=call.name, args=args))
 
-        if not args_ok:
+        # 守卫：执行前决策（放行可改写参数；拒绝返回原因字符串）
+        decision = await self._ctx.emit_waterfall(
+            "tools/pre-execute",
+            {"call_id": call.id, "tool_name": call.name, "args": args, "args_ok": args_ok},
+        )
+        if not isinstance(decision, dict):
+            reason = decision if isinstance(decision, str) and decision else f"tool '{call.name}' denied by guard"
+            result = ToolResult(call_id=call.id, name=call.name, result=reason, is_error=True)
+        elif not args_ok:
             result = ToolResult(
                 call_id=call.id,
                 name=call.name,
@@ -202,7 +213,26 @@ class Agent:
                 is_error=True,
             )
         else:
-            result = await registry.execute_tool(call.name, call.id, args)
+            result = await registry.execute_tool(call.name, call.id, decision.get("args", args))
+
+        # 守卫：结果后处理（可改写 result / is_error）
+        post = await self._ctx.emit_waterfall(
+            "tools/post-execute",
+            {
+                "call_id": call.id,
+                "tool_name": call.name,
+                "args": args,
+                "result": result.result,
+                "is_error": result.is_error,
+            },
+        )
+        if isinstance(post, dict):
+            result = ToolResult(
+                call_id=call.id,
+                name=call.name,
+                result=post.get("result", result.result),
+                is_error=bool(post.get("is_error", result.is_error)),
+            )
 
         value = result.result
         if value is not None and not isinstance(value, _JSON_SCALARS):
