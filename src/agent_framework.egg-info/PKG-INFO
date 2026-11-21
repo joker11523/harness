@@ -1,0 +1,10 @@
+Metadata-Version: 2.4
+Name: agent-framework
+Version: 0.1.0
+Summary: deepseek-harness (dsh) core skeleton re-implemented in Python
+Requires-Python: >=3.10
+Requires-Dist: pydantic>=2
+Requires-Dist: httpx>=0.27
+Requires-Dist: loguru>=0.7
+Requires-Dist: pyyaml>=6
+Requires-Dist: beautifulsoup4>=4.12

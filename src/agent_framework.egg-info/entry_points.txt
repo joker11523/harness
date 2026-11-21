@@ -1,0 +1,2 @@
+[console_scripts]
+dshpy = agent_framework.cli:main
