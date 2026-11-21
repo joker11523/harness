@@ -111,6 +111,10 @@ class Context:
         except KeyError:
             raise Exception(f"Service {name} not found")
 
+    def get_optional_service(self, name:str):
+        """取可选服务：不存在返回 None 而非抛错（可选依赖语义）。"""
+        return self._service.get(name)
+
 
 
 

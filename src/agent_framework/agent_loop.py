@@ -15,6 +15,7 @@ import time
 
 from agent_framework.events import (
     AssistantMessage,
+    ContextCompacted,
     StepEnd,
     StepStart,
     ToolCall,
@@ -34,7 +35,7 @@ _JSON_SCALARS = (str, dict, list, int, float, bool)
 class Agent:
     """turn 的操作员：只存 ctx 与 session_log，其他能力用时现取。"""
 
-    def __init__(self, ctx, session_log: SessionLog, max_steps: int = 20) -> None:
+    def __init__(self, ctx, session_log: SessionLog, max_steps: int = 100) -> None:
         self._ctx = ctx
         self._session_log = session_log
         self._max_steps = max_steps
@@ -50,6 +51,12 @@ class Agent:
         turn_id = f"t{int(time.time() * 1000)}"
 
         log.append(TurnStart(session_id=sid, turn_id=turn_id))
+
+        # 可选的上下文压缩：超阈值时把旧历史替换为摘要（无该服务则跳过）
+        compactor = self._ctx.get_optional_service("compaction")
+        if compactor is not None:
+            await compactor.maybe_compact()
+
         log.append(UserMessage(session_id=sid, content=user_input))
         await self._ctx.emit("turn/started", {"turn_id": turn_id, "user_input": user_input})
 
@@ -88,10 +95,29 @@ class Agent:
             {"role": "system", "content": self._ctx.get_service("system_prompt").build()}
         ]
         events = self._session_log.events()
+
+        # 压缩边界：最近一个 context/compacted 决定旧事件被摘要替代的范围
+        boundary = None
+        for event in reversed(events):
+            if isinstance(event, ContextCompacted):
+                boundary = event
+                break
+        if boundary is not None:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": f"[历史摘要] 以下是此前对话的压缩版要点：\n{boundary.summary}",
+                }
+            )
+
+        effective_start = 0 if boundary is None else boundary.covered_until_seq + 1
         n = len(events)
         i = 0
         while i < n:
             event = events[i]
+            if event.seq < effective_start:
+                i += 1
+                continue
             if isinstance(event, UserMessage):
                 messages.append({"role": "user", "content": event.content})
                 i += 1
@@ -123,6 +149,8 @@ class Agent:
             elif isinstance(event, ToolResultEvent):
                 messages.append(self._tool_result_wire(event))
                 i += 1
+            elif isinstance(event, ContextCompacted):
+                i += 1   # 已在开头输出摘要，跳过
             else:  # turn/step 等控制事件不进模型历史
                 i += 1
         return messages

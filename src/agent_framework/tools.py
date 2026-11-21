@@ -39,6 +39,10 @@ class ToolRegistry:
             {"type": "function", "function": {"name": s.name, "description": s.description, "parameters": s.parameters}}
             for s, _ in self._tools.values()]
 
+    def entries(self) -> list[tuple[ToolSpec, Callable]]:
+        """返回 (spec, fn) 列表（供子代理复制工具集等场景使用，只读语义）。"""
+        return list(self._tools.values())
+
     async def execute_tool(self, name: str,call_id, args) -> ToolResult:
         entry = self._tools.get(name)
         if entry is None:

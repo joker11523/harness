@@ -88,6 +88,20 @@ class TurnEnd(_EventBase):
     turn_id: str
 
 
+class ContextCompacted(_EventBase):
+    """上下文压缩标记：seq <= covered_until_seq 的对话事件由本摘要替代。
+
+    由 Compactor 落盘；投影时遇到本事件即输出摘要消息，
+    并跳过 seq <= covered_until_seq 的 user/assistant/tool 事件。
+    日志本身 append-only（不删旧事件），压缩只新增。
+    """
+
+    type: Literal["context/compacted"] = "context/compacted"
+    summary: str
+    covered_until_seq: int
+    strategy: str = "default"
+
+
 # 判别联合体：按 type 字段自动分派到上面的子类
 SessionEvent = Annotated[
     Union[
@@ -99,6 +113,7 @@ SessionEvent = Annotated[
         StepStart,
         StepEnd,
         TurnEnd,
+        ContextCompacted,
     ],
     Field(discriminator="type"),
 ]
@@ -117,4 +132,5 @@ __all__ = [
     "StepStart",
     "StepEnd",
     "TurnEnd",
+    "ContextCompacted",
 ]

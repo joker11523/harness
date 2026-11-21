@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import sys
 from pathlib import Path
@@ -32,13 +33,14 @@ from agent_framework import Context
 from agent_framework.agent_loop import Agent
 from agent_framework.compaction import Compactor
 from agent_framework.guards import ToolGuards
-from agent_framework.llm.base import TextDelta
+from agent_framework.llm.base import LLMRequest, TextDelta
 from agent_framework.llm.openai_compat import OpenAICompatProvider
 from agent_framework.log import logger
 from agent_framework.plugins.fs_tools import FsTools
 from agent_framework.plugins.host import PluginHost
 from agent_framework.plugins.shell_tools import ShellTools
 from agent_framework.plugins.skill_tools import SkillTools
+from agent_framework.plugins.web_tools import WebTools
 from agent_framework.session_log import SessionLog
 from agent_framework.subagent import SubagentTools
 from agent_framework.system_prompt import SystemPromptProvider
@@ -63,9 +65,13 @@ class App:
         api_key: str,
         base_url: str,
         model: str,
+        models_file: Path | None = None,
     ) -> None:
         self.ctx = Context()
         ctx = self.ctx
+        self._base_url = base_url
+        self._api_key = api_key
+        self._models_file = models_file or (workspace.parent / "models.json")
 
         ctx.set_service(
             "llm",
@@ -77,7 +83,17 @@ class App:
         ]
         if skills_dir:
             sections.append("需要方法指导时可查阅技能（list_skills）。")
-        ctx.set_service("system_prompt", SystemPromptProvider(*sections))
+        provider = SystemPromptProvider(*sections)
+
+        # AGENTS.md：仓库级规则文件（开放标准），找到则作为项目须知注入。
+        # 查找顺序：cwd → workspace；截断 8000 字符防膨胀。
+        self._agents_md_source: Path | None = None
+        self._agents_md_text: str | None = None
+        agents_text = self._load_agents_md(workspace)
+        if agents_text:
+            self._agents_md_text = agents_text
+            provider.add_section(f"项目须知（AGENTS.md，必须遵守）:\n{agents_text}")
+        ctx.set_service("system_prompt", provider)
 
         self.registry = ToolRegistry(ctx)
         ctx.set_service("tools", self.registry)
@@ -92,6 +108,21 @@ class App:
         self.session_log: SessionLog | None = None
         self.agent: Agent | None = None
         self.sessions_dir = sessions_dir
+        self.workspace = workspace
+
+    def _load_agents_md(self, workspace: Path) -> str | None:
+        """读 AGENTS.md（cwd 优先，其次 workspace）；不存在/为空返回 None。"""
+        for base in (Path.cwd(), workspace):
+            candidate = base / "AGENTS.md"
+            if candidate.is_file():
+                try:
+                    text = candidate.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    continue
+                if text:
+                    self._agents_md_source = candidate
+                    return text[:8_000]
+        return None
 
     def new_session(self, session_id: str | None = None) -> None:
         from time import time
@@ -137,11 +168,215 @@ class App:
         lines = [f"{e.seq:>3} {e.type} {getattr(e, 'tool_name', '')}".rstrip() for e in self.session_log.events()]
         return f"事件数: {len(lines)}\n" + "\n".join(lines)
 
+    def cmd_agents(self) -> str:
+        if self._agents_md_text:
+            source = self._agents_md_source
+            where = f"（来源: {source}）" if source else ""
+            return f"AGENTS.md 已加载并注入 system prompt{where}:\n\n{self._agents_md_text}"
+        return "未找到 AGENTS.md（查找位置: 当前目录、workspace；创建后重启生效）"
+
+    def _session_summaries(self) -> list[dict]:
+        """扫描 sessions 目录，为每个会话文件取摘要（时间/事件数/首条用户消息）。"""
+        import json as _json
+        from datetime import datetime
+
+        items = []
+        for path in sorted(self.sessions_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True):
+            event_count = 0
+            first_user = ""
+            last_user = ""
+            mtime = datetime.fromtimestamp(path.stat().st_mtime).strftime("%m-%d %H:%M")
+            try:
+                with path.open("r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            obj = _json.loads(line)
+                        except _json.JSONDecodeError:
+                            continue
+                        event_count += 1
+                        if obj.get("type") == "user/message":
+                            content = obj.get("content", "")
+                            if not first_user:
+                                first_user = content
+                            last_user = content
+            except OSError:
+                continue
+            is_sub = "-sub" in path.stem
+            items.append({
+                "id": path.stem,
+                "events": event_count,
+                "mtime": mtime,
+                "preview": (first_user or "（无用户消息）")[:24],
+                "last": (last_user or "")[:24],
+                "is_sub": is_sub,
+            })
+        return items
+
     def cmd_sessions(self) -> str:
-        items = sorted(self.sessions_dir.glob("*.jsonl"))
+        items = [s for s in self._session_summaries() if not s["is_sub"]]
         if not items:
             return "（无历史会话）"
-        return "历史会话:\n" + "\n".join(f"  - {p.stem}" for p in items)
+        current = self.session_log.session_id if self.session_log else ""
+        lines = []
+        for idx, s in enumerate(items, 1):
+            mark = " ← 当前" if s["id"] == current else ""
+            lines.append(f"  {idx:>3}. {s['id']}  {s['mtime']}  {s['events']:>3} 事件  {s['preview']}{mark}")
+        return (
+            "历史会话（新→旧）:\n" + "\n".join(lines)
+            + f"\n恢复方式: /resume <序号|会话id>"
+        )
+
+    def _resolve_session_choice(self, choice: str) -> str | None:
+        """/resume 参数 → 会话 id（序号按 /sessions 列表顺序；找不到返回 None）。"""
+        choice = choice.strip()
+        items = [s for s in self._session_summaries() if not s["is_sub"]]
+        if choice.isdigit():
+            n = int(choice)
+            if 1 <= n <= len(items):
+                return items[n - 1]["id"]
+            return None
+        # 直接给 id：子会话（-subN）不允许恢复
+        for s in items:
+            if s["id"] == choice:
+                return s["id"]
+        return None
+
+    def cmd_resume(self, choice: str) -> str:
+        sid = self._resolve_session_choice(choice)
+        if sid is None:
+            return f"找不到会话 {choice!r}（先 /sessions 看序号）"
+        if self.session_log and sid == self.session_log.session_id:
+            return f"当前已是会话 {sid}"
+        events = self.resume_session(sid)
+        return f"已恢复会话 {sid}（{len(events)} 个事件）\n继续对话即可；/events 查看全部历史"
+
+    def _fetch_models(self) -> list[str]:
+        """向网关拉取可用模型列表（失败返回空，命令仍可用）。"""
+        import httpx
+
+        try:
+            response = httpx.get(
+                f"{self._base_url.rstrip('/')}/models",
+                headers={"Authorization": f"Bearer {self._api_key}"},
+                trust_env=False,
+                timeout=5,
+            )
+            return [m.get("id", "") for m in response.json().get("data", []) if m.get("id")]
+        except Exception:
+            return []
+
+    # ---- models.json：多套模型配置的持久化 ----
+
+    def _load_models_config(self) -> dict:
+        if not self._models_file.is_file():
+            return {}
+        try:
+            data = json.loads(self._models_file.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def _save_models_config(self, config: dict) -> None:
+        self._models_file.write_text(
+            json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+    async def _test_model(self, base_url: str, api_key: str, model: str) -> tuple[bool, str]:
+        """用新配置发一个最小请求，验证通不通。"""
+        provider = OpenAICompatProvider(
+            model_name=model, base_url=base_url, api_key=api_key
+        )
+
+        async def consume() -> bool:
+            request = LLMRequest(
+                model=model,
+                messages=[{"role": "user", "content": "ping"}],
+                max_tokens=8,
+            )
+            async for _chunk in provider.stream(request):
+                return True
+            return False
+
+        try:
+            got = await asyncio.wait_for(consume(), timeout=20)
+            return (True, "连通正常") if got else (False, "服务器返回为空（无任何流内容）")
+        except asyncio.TimeoutError:
+            return False, "连接超时（20s）"
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+
+    def _apply_model_config(self, name: str, entry: dict) -> None:
+        """用一份完整配置重建 llm 服务（换 url/key/model 全都生效）。"""
+        base_url = str(entry.get("base_url", "")).rstrip("/")
+        api_key = str(entry.get("api_key", ""))
+        model = str(entry.get("model", ""))
+        self._base_url = base_url
+        self._api_key = api_key
+        self.ctx.set_service(
+            "llm",
+            OpenAICompatProvider(model_name=model, base_url=base_url, api_key=api_key),
+        )
+
+    async def cmd_model(self, arg: str) -> str:
+        """/model：无参列出；/model add 新增配置（测通后保存）；/model <名称> 切换。"""
+        provider = self.ctx.get_service("llm")
+        arg = arg.strip()
+        saved = self._load_models_config()
+
+        # ---- 新增配置：交互填写 → 测连通 → 保存并切换 ----
+        if arg == "add":
+            print("新增模型配置（四项回车确认，空值取消）：")
+            name = input("  配置名称（如 my-gw）：").strip()
+            base_url = input("  base_url（如 http://127.0.0.1:10000/v1）：").strip()
+            model = input("  模型名（如 chat-lite）：").strip()
+            api_key = input("  api-key：").strip()
+            if not all((name, base_url, model, api_key)):
+                return "已取消（字段不能为空）"
+            print(f"  测试连通: {base_url} @ {model} …")
+            ok, detail = await self._test_model(base_url, api_key, model)
+            if not ok:
+                return f"✗ 未通过，不保存。原因: {detail}"
+            saved[name] = {
+                "base_url": base_url,
+                "api_key": api_key,
+                "model": model,
+            }
+            self._save_models_config(saved)
+            self._apply_model_config(name, saved[name])
+            return (
+                f"✓ [{name}] 已保存并切换: {model} @ {base_url}\n"
+                f"  配置文件: {self._models_file}（含明文 api-key，勿提交版本库/外传）"
+            )
+
+        if not arg:
+            available = self._fetch_models()
+            current = provider.model_name
+            lines = [f"当前模型: {current}", f"当前网关: {self._base_url}"]
+            if available:
+                lines.append("网关可用模型:")
+                lines += [f"  - {m}" + (" ← 当前" if m == current else "") for m in available]
+            else:
+                lines.append("（网关模型列表获取失败，可直接指定名称切换）")
+            if saved:
+                lines.append(f"已保存配置（{self._models_file.name}）:")
+                for name, entry in saved.items():
+                    mark = " ← 当前" if entry.get("model") == current and entry.get("base_url") == self._base_url else ""
+                    lines.append(f"  - {name}: {entry.get('model')} @ {entry.get('base_url')}{mark}")
+            lines.append("切换: /model <模型名|配置名>   新增: /model add")
+            return "\n".join(lines)
+
+        # ---- 切换：已保存配置 → 重建 provider；否则只换模型名 ----
+        if arg in saved:
+            self._apply_model_config(arg, saved[arg])
+            entry = saved[arg]
+            return f"已切换到配置 [{arg}]: {entry.get('model')} @ {entry.get('base_url')}"
+
+        old = provider.model_name
+        provider.model_name = arg
+        return f"模型已切换: {old} → {arg}（下一轮对话生效）"
 
     async def shutdown(self) -> None:
         """卸载插件（含异步 disposer），最后关 Context。"""
@@ -216,6 +451,20 @@ async def repl(app: App, plain: bool, session_id: str | None) -> None:
             app.new_session()
             print(f"新会话: {app.session_log.session_id}")
             continue
+        if line.startswith("/resume"):
+            parts = line.split(maxsplit=1)
+            if len(parts) < 2:
+                print("用法: /resume <序号|会话id>（先 /sessions 看列表）")
+            else:
+                print(app.cmd_resume(parts[1]))
+            continue
+        if line.startswith("/model"):
+            parts = line.split(maxsplit=1)
+            print(await app.cmd_model(parts[1] if len(parts) > 1 else ""))
+            continue
+        if line == "/agents":
+            print(app.cmd_agents())
+            continue
         if line in commands:
             print(commands[line]())
             continue
@@ -246,7 +495,11 @@ _HELP = """可用命令:
   /tools     列出装载的工具
   /plugins   列出装载的插件
   /events    查看当前会话事件序列（审计）
-  /sessions  列出历史会话
+  /sessions  列出历史会话（带序号/时间/事件数/首句预览）
+  /resume N  恢复第 N 号历史会话（也可用 /resume <会话id>）
+  /model     查看/切换模型（无参列出，/model <模型名|配置名> 切换）
+  /model add 新增模型配置（填 api-key/url/模型名，测通后保存并切换）
+  /agents    查看已加载的 AGENTS.md 项目须知
   /clear     开新会话
   /exit      退出"""
 
@@ -266,6 +519,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--skills", default=DEFAULT_SKILLS_DIR, help="技能目录（'none' 关闭）")
     parser.add_argument("--model", default=os.environ.get("LLM_MODEL", "chat-lite"))
     parser.add_argument("--base-url", default=os.environ.get("LLM_BASE_URL", "http://127.0.0.1:10000/v1"))
+    parser.add_argument("--models-file", default=None, help="多套模型配置文件（默认 项目根/models.json）")
     parser.add_argument("--plain", action="store_true", help="关闭流式逐字打印")
     return parser.parse_args(argv)
 
@@ -286,6 +540,7 @@ def main(argv: list[str] | None = None) -> None:
         api_key=api_key,
         base_url=args.base_url,
         model=args.model,
+        models_file=Path(args.models_file) if args.models_file else None,
     )
 
     if args.prompt:

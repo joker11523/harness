@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-framework"
+version = "0.1.0"
+description = "deepseek-harness (dsh) core skeleton re-implemented in Python"
+requires-python = ">=3.10"
+dependencies = [
+    "pydantic>=2",
+    "httpx>=0.27",
+    "loguru>=0.7",
+    "pyyaml>=6",
+    "beautifulsoup4>=4.12",
+]
+
+[project.scripts]
+# 安装后可直接敲 dshpy 启动 REPL（等价 python -m agent_framework）
+dshpy = "agent_framework.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["test"]

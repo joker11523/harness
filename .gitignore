@@ -1,0 +1,19 @@
+# 密钥与本地配置（切勿提交，含明文 API key）
+models.json
+.env
+.env.*
+
+# 运行时数据
+sessions/
+workspace/
+logs/
+memory/
+
+# IDE / 编辑器
+.idea/
+.vscode/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+.pytest_cache/
