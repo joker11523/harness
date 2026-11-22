@@ -21,6 +21,7 @@ stdout / stderr / exit_code / 耗时，输出截断、超时杀进程。
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from pathlib import Path
 from typing import Callable
@@ -81,17 +82,19 @@ class ShellTools:
         logger.warning("[shell] exec: {!r} (cwd={}, timeout={:.0f}s)", command, self.root, timeout)
 
         start = time.monotonic()
-        proc = await asyncio.create_subprocess_shell(
-            command,
+        spawn_kwargs = dict(
             cwd=str(self.root),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
+        if os.name != "nt":
+            # POSIX：新开进程组，超时可整组击杀。
+            spawn_kwargs["start_new_session"] = True
+        proc = await asyncio.create_subprocess_shell(command, **spawn_kwargs)
         try:
             stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         except asyncio.TimeoutError:
-            proc.kill()           # Windows 下杀的是 shell；孤儿子进程自行结束
-            await proc.wait()     # 收尸，避免进程句柄泄漏
+            await self._kill_tree(proc)     # 杀整棵进程树，避免子进程成孤儿
             raise ShellError(
                 f"command timed out after {timeout:.0f}s (killed): {command}"
             ) from None
@@ -113,6 +116,36 @@ class ShellTools:
     # ------------------------------------------------------------------
     # 辅助
     # ------------------------------------------------------------------
+
+    async def _kill_tree(self, proc) -> None:
+        """超时后击杀整棵进程树（Windows: taskkill /T；POSIX: 进程组 SIGKILL）。"""
+        pid = proc.pid
+        if os.name == "nt":
+            try:
+                killer = await asyncio.create_subprocess_exec(
+                    "taskkill", "/F", "/T", "/PID", str(pid),
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await killer.wait()
+            except Exception:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+        else:
+            import signal
+            try:
+                os.killpg(os.getpgid(pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+        try:
+            await proc.wait()
+        except Exception:
+            pass
 
     def _truncate(self, text: str) -> tuple[str, bool]:
         if len(text) <= self.max_output_chars:

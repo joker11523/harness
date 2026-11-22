@@ -35,10 +35,15 @@ class TurnStart(_EventBase):
 
 
 class UserMessage(_EventBase):
-    """用户输入的消息。"""
+    """用户输入的消息。
+
+    ``source`` 区分"真实用户"与"系统/守卫注入"（如防死循环提醒）。
+    投影时二者都作为 user 角色进入模型历史，但审计时可据此区分来源。
+    """
 
     type: Literal["user/message"] = "user/message"
     content: str
+    source: str = "user"
 
 
 class AssistantMessage(_EventBase):

@@ -226,9 +226,17 @@ class Agent:
         log.append(ToolCall(session_id=sid, call_id=call.id, tool_name=call.name, args=args))
 
         # 守卫：执行前决策（放行可改写参数；拒绝返回原因字符串）
+        # original_* 保留调用方原始身份：单调守卫据此评估策略，避免被上游改写绕过。
         decision = await self._ctx.emit_waterfall(
             "tools/pre-execute",
-            {"call_id": call.id, "tool_name": call.name, "args": args, "args_ok": args_ok},
+            {
+                "call_id": call.id,
+                "tool_name": call.name,
+                "args": args,
+                "args_ok": args_ok,
+                "original_tool_name": call.name,
+                "original_args": args,
+            },
         )
         if not isinstance(decision, dict):
             reason = decision if isinstance(decision, str) and decision else f"tool '{call.name}' denied by guard"
@@ -243,7 +251,7 @@ class Agent:
         else:
             result = await registry.execute_tool(call.name, call.id, decision.get("args", args))
 
-        # 守卫：结果后处理（可改写 result / is_error）
+        # 守卫：结果后处理（可改写 result / is_error，并通过 additionalContexts 注入附加上下文）
         post = await self._ctx.emit_waterfall(
             "tools/post-execute",
             {
@@ -254,6 +262,7 @@ class Agent:
                 "is_error": result.is_error,
             },
         )
+        extra_contexts: list = []
         if isinstance(post, dict):
             result = ToolResult(
                 call_id=call.id,
@@ -261,10 +270,17 @@ class Agent:
                 result=post.get("result", result.result),
                 is_error=bool(post.get("is_error", result.is_error)),
             )
+            extra_contexts = post.get("additionalContexts") or []
 
+        # 结果先做一次"可 JSON 快照"校验：任何非 JSON 可表示的结果都规范化为
+        # is_error 文本，保证落盘事件与后续请求编码绝不因工具返回值炸掉（不变式）。
         value = result.result
-        if value is not None and not isinstance(value, _JSON_SCALARS):
-            value = str(value)
+        is_error = result.is_error
+        try:
+            json.dumps(value, ensure_ascii=False)
+        except (TypeError, ValueError) as exc:
+            value = f"[结果不可序列化，已规范化为错误: {type(value).__name__}: {exc}]"
+            is_error = True
 
         log.append(
             ToolResultEvent(
@@ -272,7 +288,22 @@ class Agent:
                 call_id=call.id,
                 tool_name=call.name,
                 result=value,
-                is_error=result.is_error,
+                is_error=is_error,
             )
         )
         await self._ctx.emit("tool/result", result)
+
+        # 守卫/插件注入的附加上下文：必须排在工具结果之后进入模型历史，
+        # 否则会打断 assistant(tool_calls) → tool(result) 的相邻配对（对齐 dsh additionalContexts）。
+        for item in extra_contexts:
+            if isinstance(item, str):
+                content, source = item, "notice"
+            elif isinstance(item, dict):
+                content = item.get("content")
+                source = item.get("source") or "notice"
+            else:
+                continue
+            if content:
+                log.append(
+                    UserMessage(session_id=sid, content=str(content), source=str(source))
+                )

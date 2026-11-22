@@ -151,3 +151,41 @@ def test_replay_rejects_corrupted_line(make_log):
     fresh = make_log()
     with pytest.raises(Exception):
         fresh.replay()
+
+
+# ---------------------------------------------------------------------------
+# replay 修复：崩溃遗留的孤儿 tool/call 自动补结果
+# ---------------------------------------------------------------------------
+
+def test_replay_repairs_open_tool_call(make_log):
+    """有 tool/call 无 tool/result（进程中断）：replay 后自动补一条 is_error 结果。"""
+    log = make_log()
+    log.append(UserMessage(session_id="s1", content="开始"))
+    log.append(ToolCall(session_id="s1", call_id="c1", tool_name="shell", args={"cmd": "dir"}))
+    # 故意不写 c1 的 result，模拟崩溃
+
+    fresh = make_log()          # 模拟进程重启
+    events = fresh.replay()
+
+    repaired = [e for e in events if e.type == "tool/result" and e.call_id == "c1"]
+    assert len(repaired) == 1
+    assert repaired[0].is_error is True
+    assert repaired[0].tool_name == "shell"
+
+    # 修复结果已落盘：再开一个实例回放，不应重复补
+    again = make_log()
+    again_events = again.replay()
+    assert len([e for e in again_events if e.type == "tool/result" and e.call_id == "c1"]) == 1
+
+
+def test_replay_does_not_repair_paired_calls(make_log):
+    """正常配对的调用：replay 不得凭空补结果。"""
+    log = make_log()
+    log.append(ToolCall(session_id="s1", call_id="c9", tool_name="shell", args={}))
+    log.append(ToolResultEvent(session_id="s1", call_id="c9", tool_name="shell", result="ok"))
+
+    fresh = make_log()
+    events = fresh.replay()
+    results = [e for e in events if e.type == "tool/result" and e.call_id == "c9"]
+    assert len(results) == 1
+    assert results[0].is_error is False

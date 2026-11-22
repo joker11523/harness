@@ -229,3 +229,60 @@ def test_context_compacted_event_parses_from_jsonl(tmp_path):
         lines = [l for l in f.read().splitlines() if l.strip()]
     parsed_types = {type(EVENT_ADAPTER.validate_json(line)).__name__ for line in lines}
     assert "ContextCompacted" in parsed_types
+
+
+# ---------------------------------------------------------------------------
+# 工具配对安全：压缩切口不得把 tool/call 与 tool/result 切到两侧
+# ---------------------------------------------------------------------------
+
+def test_split_keeps_tool_pair_on_one_side(tmp_path):
+    """平衡历史：被压区里每个 tool/call 都有对应的 tool/result（不产生孤儿）。"""
+    from agent_framework.events import (
+        AssistantMessage,
+        ToolCall,
+        ToolResultEvent,
+        TurnStart,
+        UserMessage,
+    )
+
+    log = SessionLog(session_id="s1", logdir_path=str(tmp_path))
+    log.append(TurnStart(session_id="s1", turn_id="t1"))
+    log.append(UserMessage(session_id="s1", content="q1"))
+    log.append(AssistantMessage(session_id="s1", content=""))
+    log.append(ToolCall(session_id="s1", call_id="c1", tool_name="echo", args={}))
+    log.append(ToolResultEvent(session_id="s1", call_id="c1", tool_name="echo", result="ok"))
+    log.append(TurnStart(session_id="s1", turn_id="t2"))
+    log.append(UserMessage(session_id="s1", content="q2"))
+    log.append(TurnStart(session_id="s1", turn_id="t3"))  # 当前空 turn
+
+    comp = Compactor(Context(), log, max_chars=1, keep_turns=1)
+    old, cut = comp._split(log.events(), None)
+
+    old_calls = {e.call_id for e in old if e.type == "tool/call"}
+    old_results = {e.call_id for e in old if e.type == "tool/result"}
+    assert old_calls == old_results
+    # 被压区确实是完整的 turn1
+    assert "q1" in [e.content for e in old if e.type == "user/message"]
+
+
+def test_split_skips_when_open_tool_call_exists(tmp_path):
+    """存在未闭合调用（崩溃现场）：本轮跳过压缩，等 replay 修复后再压。"""
+    from agent_framework.events import (
+        AssistantMessage,
+        ToolCall,
+        TurnStart,
+        UserMessage,
+    )
+
+    log = SessionLog(session_id="s1", logdir_path=str(tmp_path))
+    log.append(TurnStart(session_id="s1", turn_id="t1"))
+    log.append(UserMessage(session_id="s1", content="q1"))
+    log.append(AssistantMessage(session_id="s1", content=""))
+    log.append(ToolCall(session_id="s1", call_id="c1", tool_name="echo", args={}))
+    # 故意不写 c1 的结果，模拟进程中断
+    log.append(TurnStart(session_id="s1", turn_id="t2"))
+    log.append(TurnStart(session_id="s1", turn_id="t3"))
+
+    comp = Compactor(Context(), log, max_chars=1, keep_turns=1)
+    old, cut = comp._split(log.events(), None)
+    assert old == []  # 有未闭合调用 → 不压缩

@@ -136,12 +136,8 @@ class SubagentTools:
         parent_registry = parent_ctx.get_optional_service("tools")
         if parent_registry is None:
             return None
-        child = ToolRegistry(_StandaloneCtx())
-        for spec, fn in parent_registry.entries():
-            if spec.name == "subagent":
-                continue
-            child.register(spec, fn)
-        return child
+        # 作用域化派生：复制工具与超时，剔除 subagent 防递归，状态与主表隔离。
+        return parent_registry.scoped(_StandaloneCtx(), exclude=("subagent",))
 
     # ------------------------------------------------------------------
     # 工具声明

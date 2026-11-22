@@ -47,12 +47,14 @@ class ToolGuards:
     ) -> None:
         self._rules: dict[str, Rule] = dict(rules or {})
         self._audit = audit
+        self._ctx = None
 
     # ------------------------------------------------------------------
     # 插件入口
     # ------------------------------------------------------------------
 
     def setup(self, ctx) -> Callable[[], None]:
+        self._ctx = ctx
         disposers = [
             ctx.on(PRE_EXECUTE, self._pre_execute),
             ctx.on(POST_EXECUTE, self._post_execute),
@@ -78,6 +80,23 @@ class ToolGuards:
         if rule == "deny":
             logger.warning("[guard] 拒绝工具 {!r}（策略 deny）", tool_name)
             return f"tool '{tool_name}' 被策略禁止"
+
+        # 审批 seam：一次一问；没有审批通道时 fail-closed（默认拒绝）。
+        if rule == "ask":
+            approver = None
+            if self._ctx is not None:
+                approver = self._ctx.get_optional_service("approval")
+            if approver is None:
+                logger.warning("[guard] 工具 {!r} 需要审批但未配置审批通道，默认拒绝", tool_name)
+                return f"tool '{tool_name}' 需要审批，但未配置审批通道（默认拒绝）"
+            decision = approver(payload)
+            if inspect.isawaitable(decision):
+                decision = await decision
+            if decision is True:
+                return await next_fn(payload)
+            if isinstance(decision, str) and decision:
+                return decision
+            return f"tool '{tool_name}' 未获批准"
 
         # 审批回调：同步或异步均可
         decision = rule(payload)

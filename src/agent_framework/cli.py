@@ -38,6 +38,7 @@ from agent_framework.llm.openai_compat import OpenAICompatProvider
 from agent_framework.log import logger
 from agent_framework.plugins.fs_tools import FsTools
 from agent_framework.plugins.host import PluginHost
+from agent_framework.plugins.repeat_tool_reminder import RepeatToolReminder
 from agent_framework.plugins.shell_tools import ShellTools
 from agent_framework.plugins.skill_tools import SkillTools
 from agent_framework.plugins.web_tools import WebTools
@@ -103,6 +104,7 @@ class App:
         self.host.mount(ShellTools(workspace))
         self.host.mount(WebTools())
         self.host.mount(ToolGuards({"run_command": "allow"}, audit=False))
+        self.host.mount(RepeatToolReminder())
         if skills_dir and Path(skills_dir).is_dir():
             self.host.mount(SkillTools(skills_dir))
         self.session_log: SessionLog | None = None

@@ -111,7 +111,26 @@ class Compactor:
 
         keep_from_seq: 保留区第一个事件的 seq；seq < keep_from_seq 的对话事件进摘要。
         最近 keep_turns 个 turn 完整保留。
+
+        关键安全约束（对齐 dsh compaction/tool-pairing）：切口必须落在
+        「未应答工具调用数 = 0」的平衡位置，绝不能把 ``tool/call`` 与它的
+        ``tool/result`` 切到两侧——否则投影出的保留区会以一条没有前置
+        assistant tool_calls 的 ``role=tool`` 消息开头，OpenAI 兼容接口直接 400。
         """
+        prev_boundary = boundary[0] if boundary is not None else -1
+
+        # 日志里若还有未闭合的工具调用（崩溃现场），此刻不压缩：保留区会带着
+        # 一条没有结果的 assistant tool_calls，投影必 400。等 replay 修复后再压。
+        open_calls: set[str] = set()
+        for event in events:
+            if event.type == "tool/call":
+                open_calls.add(event.call_id)
+            elif event.type == "tool/result":
+                open_calls.discard(event.call_id)
+        if open_calls:
+            return [], prev_boundary + 1
+
+
         # 收集全部 turn 的 TurnStart seq，划定保留区起点。
         # 注意：maybe_compact 在当前 turn 的 TurnStart 落盘之后、UserMessage 之前
         # 调用——当前 turn 是"空 turn"，不占保留名额，从倒数第二个算起。
@@ -122,29 +141,44 @@ class Compactor:
             index = max(0, len(completed_turns) - keep)
             return completed_turns[index] if completed_turns else 0
 
-        keep_seq_limit = boundary_from_keep(self._keep_turns)
+        desired = boundary_from_keep(self._keep_turns)
 
-        if boundary is not None and boundary[0] + 1 >= keep_seq_limit:
-            # 上一轮压缩已覆盖到保留区：只压"上次边界之后"的内容
-            keep_seq_limit = boundary[0] + 1
+        # 只在平衡切口里挑：起点必须晚于上一道边界（不能回卷已压区），
+        # 且不晚于 desired（不把 keep_turns 区域压掉，宁少压不多压）。
+        candidates = [
+            cut for cut in self._balanced_cut_seqs(events)
+            if prev_boundary < cut <= desired
+        ]
+        if not candidates:
+            return [], desired
+        keep_from_seq = max(candidates)
 
-        def old_events_below(limit: int) -> list:
-            return [
-                e for e in events
-                if e.seq < limit
-                and e.type in ("user/message", "assistant/message", "tool/call", "tool/result")
-                and (boundary is None or e.seq > boundary[0])
-            ]
+        old_events = [
+            e for e in events
+            if prev_boundary < e.seq < keep_from_seq
+            and e.type in ("user/message", "assistant/message", "tool/call", "tool/result")
+        ]
+        return old_events, keep_from_seq
 
-        old = old_events_below(keep_seq_limit)
-        if not old and completed_turns:
-            # 阈值已触发但保留区覆盖了全部历史：缩小保留区（保留更少的轮次），
-            # fallback 的边界 seq 更大（覆盖更多旧事件）才可能产生可压内容
-            fallback = boundary_from_keep(1)
-            if fallback > keep_seq_limit:
-                keep_seq_limit = fallback
-                old = old_events_below(keep_seq_limit)
-        return old, keep_seq_limit
+    @staticmethod
+    def _balanced_cut_seqs(events) -> list[int]:
+        """返回所有「工具配对平衡」的切口 seq（该 seq 作为保留区首事件）。
+
+        维护一个未应答 call_id 集合；在每个事件前若集合为空，则该事件的 seq
+        是一个安全切口。末尾若集合为空，再补一个 events[-1].seq + 1。
+        """
+        open_calls: set[str] = set()
+        cuts: list[int] = []
+        for event in events:
+            if not open_calls:
+                cuts.append(event.seq)
+            if event.type == "tool/call":
+                open_calls.add(event.call_id)
+            elif event.type == "tool/result":
+                open_calls.discard(event.call_id)
+        if not open_calls and events:
+            cuts.append(events[-1].seq + 1)
+        return cuts
 
     def _estimate_chars(self, events, boundary) -> int:
         """保守估算下一次投影的字符量（摘要 + 未压缩事件）。"""
