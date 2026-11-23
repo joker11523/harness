@@ -34,6 +34,7 @@ from agent_framework.agent_loop import Agent
 from agent_framework.compaction import Compactor
 from agent_framework.guards import ToolGuards
 from agent_framework.llm.base import LLMRequest, TextDelta
+from agent_framework.llm.ollama import OLLAMA_BASE_URL_EXAMPLE, OllamaProvider
 from agent_framework.llm.openai_compat import OpenAICompatProvider
 from agent_framework.log import logger
 from agent_framework.plugins.fs_tools import FsTools
@@ -66,18 +67,23 @@ class App:
         api_key: str,
         base_url: str,
         model: str,
+        provider: str = "openai",
         models_file: Path | None = None,
     ) -> None:
         self.ctx = Context()
         ctx = self.ctx
         self._base_url = base_url
         self._api_key = api_key
+        self._provider_kind = provider
         self._models_file = models_file or (workspace.parent / "models.json")
 
-        ctx.set_service(
-            "llm",
-            OpenAICompatProvider(model_name=model, base_url=base_url, api_key=api_key),
-        )
+        if provider == "ollama":
+            llm_provider = OllamaProvider(model_name=model, base_url=base_url)
+        else:
+            llm_provider = OpenAICompatProvider(
+                model_name=model, base_url=base_url, api_key=api_key
+            )
+        ctx.set_service("llm", llm_provider)
         sections = [
             "你是一个通用智能体（deepseek-harness-python），可以读写文件、执行命令、联网搜索。",
             "用户不在意你的内部实现，直接完成任务并简短汇报。",
@@ -260,9 +266,12 @@ class App:
         import httpx
 
         try:
+            headers = {}
+            if self._api_key:
+                headers["Authorization"] = f"Bearer {self._api_key}"
             response = httpx.get(
                 f"{self._base_url.rstrip('/')}/models",
-                headers={"Authorization": f"Bearer {self._api_key}"},
+                headers=headers,
                 trust_env=False,
                 timeout=5,
             )
@@ -286,11 +295,16 @@ class App:
             json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8"
         )
 
-    async def _test_model(self, base_url: str, api_key: str, model: str) -> tuple[bool, str]:
+    async def _test_model(
+        self, base_url: str, api_key: str, model: str, provider: str = "openai"
+    ) -> tuple[bool, str]:
         """用新配置发一个最小请求，验证通不通。"""
-        provider = OpenAICompatProvider(
-            model_name=model, base_url=base_url, api_key=api_key
-        )
+        if provider == "ollama":
+            test_provider = OllamaProvider(model_name=model, base_url=base_url)
+        else:
+            test_provider = OpenAICompatProvider(
+                model_name=model, base_url=base_url, api_key=api_key
+            )
 
         async def consume() -> bool:
             request = LLMRequest(
@@ -298,7 +312,7 @@ class App:
                 messages=[{"role": "user", "content": "ping"}],
                 max_tokens=8,
             )
-            async for _chunk in provider.stream(request):
+            async for _chunk in test_provider.stream(request):
                 return True
             return False
 
@@ -311,16 +325,19 @@ class App:
             return False, f"{type(exc).__name__}: {exc}"
 
     def _apply_model_config(self, name: str, entry: dict) -> None:
-        """用一份完整配置重建 llm 服务（换 url/key/model 全都生效）。"""
+        """用一份完整配置重建 llm 服务（换 url/key/model/provider 全都生效）。"""
         base_url = str(entry.get("base_url", "")).rstrip("/")
         api_key = str(entry.get("api_key", ""))
         model = str(entry.get("model", ""))
+        provider = str(entry.get("provider", "openai"))
         self._base_url = base_url
         self._api_key = api_key
-        self.ctx.set_service(
-            "llm",
-            OpenAICompatProvider(model_name=model, base_url=base_url, api_key=api_key),
-        )
+        self._provider_kind = provider
+        if provider == "ollama":
+            llm = OllamaProvider(model_name=model, base_url=base_url)
+        else:
+            llm = OpenAICompatProvider(model_name=model, base_url=base_url, api_key=api_key)
+        self.ctx.set_service("llm", llm)
 
     async def cmd_model(self, arg: str) -> str:
         """/model：无参列出；/model add 新增配置（测通后保存）；/model <名称> 切换。"""
@@ -330,21 +347,28 @@ class App:
 
         # ---- 新增配置：交互填写 → 测连通 → 保存并切换 ----
         if arg == "add":
-            print("新增模型配置（四项回车确认，空值取消）：")
-            name = input("  配置名称（如 my-gw）：").strip()
-            base_url = input("  base_url（如 http://127.0.0.1:10000/v1）：").strip()
-            model = input("  模型名（如 chat-lite）：").strip()
-            api_key = input("  api-key：").strip()
-            if not all((name, base_url, model, api_key)):
-                return "已取消（字段不能为空）"
+            print("新增模型配置（ollama 无需 api-key，可留空）：")
+            name = input("  配置名称（如 my-gw / local-llama）：").strip()
+            provider = input("  provider [openai/ollama]（默认 openai）：").strip().lower() or "openai"
+            if provider not in ("openai", "ollama"):
+                return f"已取消（未知 provider: {provider}）"
+            default_url = OLLAMA_BASE_URL_EXAMPLE if provider == "ollama" else "http://127.0.0.1:10000/v1"
+            base_url = input(f"  base_url（默认 {default_url}）：").strip() or default_url
+            model = input("  模型名（如 chat-lite / llama3.1）：").strip()
+            api_key = input("  api-key（ollama 可留空）：").strip()
+            if not all((name, base_url, model)):
+                return "已取消（名称/地址/模型不能为空）"
+            if provider != "ollama" and not api_key:
+                return "已取消（openai 需要 api-key）"
             print(f"  测试连通: {base_url} @ {model} …")
-            ok, detail = await self._test_model(base_url, api_key, model)
+            ok, detail = await self._test_model(base_url, api_key, model, provider)
             if not ok:
                 return f"✗ 未通过，不保存。原因: {detail}"
             saved[name] = {
                 "base_url": base_url,
                 "api_key": api_key,
                 "model": model,
+                "provider": provider,
             }
             self._save_models_config(saved)
             self._apply_model_config(name, saved[name])
@@ -356,7 +380,11 @@ class App:
         if not arg:
             available = self._fetch_models()
             current = provider.model_name
-            lines = [f"当前模型: {current}", f"当前网关: {self._base_url}"]
+            lines = [
+                f"当前模型: {current}",
+                f"当前网关: {self._base_url}",
+                f"当前 provider: {self._provider_kind}",
+            ]
             if available:
                 lines.append("网关可用模型:")
                 lines += [f"  - {m}" + (" ← 当前" if m == current else "") for m in available]
@@ -519,8 +547,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--workspace", default=str(root / "workspace"), help="fs/shell 工作区")
     parser.add_argument("--sessions", default=str(root / "sessions"), help="会话日志目录")
     parser.add_argument("--skills", default=DEFAULT_SKILLS_DIR, help="技能目录（'none' 关闭）")
-    parser.add_argument("--model", default=os.environ.get("LLM_MODEL", "chat-lite"))
-    parser.add_argument("--base-url", default=os.environ.get("LLM_BASE_URL", "http://127.0.0.1:10000/v1"))
+    parser.add_argument("--provider", choices=("openai", "ollama"),
+                        default=os.environ.get("LLM_PROVIDER", "openai"),
+                        help="LLM provider：openai(兼容网关) 或 ollama(本地无 key)")
+    parser.add_argument("--model", default=None,
+                        help="模型名（取 LLM_MODEL；openai 兜底 chat-lite；ollama 必须显式指定）")
+    parser.add_argument("--base-url", default=None,
+                        help="LLM 基址（取 LLM_BASE_URL；openai 兜底 127.0.0.1:10000/v1；ollama 必须显式指定）")
     parser.add_argument("--models-file", default=None, help="多套模型配置文件（默认 项目根/models.json）")
     parser.add_argument("--plain", action="store_true", help="关闭流式逐字打印")
     return parser.parse_args(argv)
@@ -529,10 +562,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
 
-    api_key = os.environ.get("LLM_API_KEY")
-    if not api_key:
-        print("缺少 key：请先设置环境变量 LLM_API_KEY")
-        sys.exit(2)
+    provider_kind = args.provider
+    if provider_kind == "ollama":
+        # 本地 Ollama：无需 api-key；但模型与地址必须显式配置，不设默认。
+        model = args.model or os.environ.get("LLM_MODEL")
+        base_url = args.base_url or os.environ.get("LLM_BASE_URL")
+        api_key = os.environ.get("LLM_API_KEY", "")
+        if not model or not base_url:
+            print(
+                "使用 --provider ollama 需显式配置："
+                "--model <本地模型名> --base-url <如 http://127.0.0.1:11434/v1>"
+                "（或设置 LLM_MODEL / LLM_BASE_URL）"
+            )
+            sys.exit(2)
+    else:
+        model = args.model or os.environ.get("LLM_MODEL") or "chat-lite"
+        base_url = args.base_url or os.environ.get("LLM_BASE_URL") or "http://127.0.0.1:10000/v1"
+        api_key = os.environ.get("LLM_API_KEY")
+        if not api_key:
+            from urllib.parse import urlparse
+            host = urlparse(base_url).hostname or ""
+            if host not in ("localhost", "127.0.0.1", "::1"):
+                print("缺少 key：请设置环境变量 LLM_API_KEY，或用 --provider ollama 走本地无 key 模型")
+                sys.exit(2)
+            api_key = ""  # 本机 OpenAI 兼容服务（LM Studio/vLLM 等）可无 key
 
     skills_dir = None if args.skills.lower() in ("none", "") else Path(args.skills)
     app = App(
@@ -540,8 +593,9 @@ def main(argv: list[str] | None = None) -> None:
         sessions_dir=Path(args.sessions),
         skills_dir=skills_dir,
         api_key=api_key,
-        base_url=args.base_url,
-        model=args.model,
+        base_url=base_url,
+        model=model,
+        provider=provider_kind,
         models_file=Path(args.models_file) if args.models_file else None,
     )
 

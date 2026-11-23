@@ -60,7 +60,7 @@ class OpenAICompatProvider:
         self,
         model_name: str,
         base_url: str,
-        api_key: str,
+        api_key: str = "",
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.model_name = model_name
@@ -82,7 +82,10 @@ class OpenAICompatProvider:
         失败一律上抛（fail loud）：非 2xx、无法解析的行、连接错误。
         """
         payload = self._build_payload(request)
-        headers = {"Authorization": f"Bearer {self.api_key}"}
+        headers: dict[str, str] = {}
+        if self.api_key:
+            # 无 key 的本地服务（如 Ollama / LM Studio）不带 Authorization
+            headers["Authorization"] = f"Bearer {self.api_key}"
         url = f"{self.base_url}/chat/completions"
         accumulator = _ToolCallAccumulator()
 
