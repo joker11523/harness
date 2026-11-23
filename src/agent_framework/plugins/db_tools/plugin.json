@@ -1,0 +1,10 @@
+{
+  "name": "db_tools",
+  "version": "0.1.0",
+  "description": "数据库 CRUD 工具：sqlite/mysql/pgsql 数据源 + 权限白名单文件控制（默认只能查），结构化语句构造不透传任意 SQL",
+  "entry": "plugin.py",
+  "enabled": true,
+  "author": "harness",
+  "tools": ["db_select", "db_insert", "db_update", "db_delete", "db_list_tables", "db_describe_table", "db_permissions"],
+  "assets": []
+}

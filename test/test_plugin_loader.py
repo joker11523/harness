@@ -28,6 +28,7 @@ BUILTIN_PLUGINS_DIR = Path(__file__).resolve().parents[1] / "src" / "agent_frame
 BUILTIN_NAMES = [
     "fs_tools", "shell_tools", "web_tools", "search_tools", "mcp",
     "memory_core", "monotonic_guards", "repeat_tool_reminder", "skill_tools",
+    "db_tools",
 ]
 
 

@@ -15,6 +15,11 @@ dependencies = [
     "beautifulsoup4>=4.12",
 ]
 
+[project.optional-dependencies]
+# db_tools 插件的数据库驱动（sqlite 走标准库零依赖）
+mysql = ["pymysql>=1.1"]
+pgsql = ["psycopg2-binary>=2.9"]
+
 [project.scripts]
 # 安装后可直接敲 dshpy 启动 REPL（等价 python -m agent_framework）
 dshpy = "agent_framework.cli:main"

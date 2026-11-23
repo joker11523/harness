@@ -37,6 +37,7 @@ from agent_framework.llm.base import LLMRequest, TextDelta
 from agent_framework.llm.ollama import OLLAMA_BASE_URL_EXAMPLE, OllamaProvider
 from agent_framework.llm.openai_compat import OpenAICompatProvider
 from agent_framework.log import logger
+from agent_framework.plugins.db_tools import DbTools
 from agent_framework.plugins.fs_tools import FsTools
 from agent_framework.plugins.host import PluginHost
 from agent_framework.plugins.loader import (
@@ -82,6 +83,8 @@ class App:
         provider: str = "openai",
         models_file: Path | None = None,
         plugins_dir: Path | None = None,
+        db_sources_file: Path | None = None,
+        db_permissions_file: Path | None = None,
         color: bool = True,
     ) -> None:
         self.ctx = Context()
@@ -139,8 +142,30 @@ class App:
         self.agent: Agent | None = None
         self.sessions_dir = sessions_dir
         self.workspace = workspace
+        # 数据库工具：显式提供 --db-sources 才装载（无配置零开销）
+        # 放在 workspace/sessions_dir 就绪之后（构造需要）
+        if db_sources_file:
+            self._mount_db_tools(db_sources_file, db_permissions_file)
         # 外部插件扫描放在 workspace/sessions_dir 就绪之后（config 要用到）
         self._collect_external_plugins(plugins_dir)
+
+    def _mount_db_tools(
+        self, sources_file: Path, permissions_file: Path | None
+    ) -> None:
+        """装载 db_tools；坏配置 fail loud 进警告（不影响其他插件）。"""
+        from agent_framework.plugins.db_tools.permissions import PermissionsError
+        from agent_framework.plugins.db_tools.sources import SourcesError
+
+        try:
+            self._mount_builtin(
+                DbTools(
+                    sources_file=sources_file,
+                    permissions_file=permissions_file,
+                    workspace=self.workspace,
+                )
+            )
+        except (SourcesError, PermissionsError) as exc:
+            self._load_warnings.append(f"db_tools 未装载: {exc}")
 
     def _mount_builtin(self, plugin) -> None:
         """装载内置插件并登记包内 plugin.json 元数据（有则登记）。"""
@@ -682,6 +707,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--models-file", default=None, help="多套模型配置文件（默认 项目根/models.json）")
     parser.add_argument("--plugins-dir", default=None,
                         help="外部插件目录：每个子目录一个插件（plugin.json + plugin.py），装载=执行其代码")
+    parser.add_argument("--db-sources", default=None, metavar="FILE",
+                        help="数据库工具数据源配置（db_sources.json）；提供后装载 db_tools 插件")
+    parser.add_argument("--db-permissions", default=None, metavar="FILE",
+                        help="数据库操作权限白名单（db_permissions.json，默认与 db-sources 同目录；不存在自动生成只读模板）")
     parser.add_argument("--plain", action="store_true", help="关闭流式逐字打印与实时过程显示")
     return parser.parse_args(argv)
 
@@ -725,6 +754,8 @@ def main(argv: list[str] | None = None) -> None:
         provider=provider_kind,
         models_file=Path(args.models_file) if args.models_file else None,
         plugins_dir=Path(args.plugins_dir) if args.plugins_dir else None,
+        db_sources_file=Path(args.db_sources) if args.db_sources else None,
+        db_permissions_file=Path(args.db_permissions) if args.db_permissions else None,
         color=supports_color() and not args.plain,
     )
 
