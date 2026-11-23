@@ -1,0 +1,10 @@
+{
+  "name": "skill_tools",
+  "version": "0.1.0",
+  "description": "技能装载插件：扫描 SKILL.md 技能包，渐进式披露——清单进 system prompt，正文按需 read_skill 读取",
+  "entry": "plugin.py",
+  "enabled": true,
+  "author": "harness",
+  "tools": ["list_skills", "read_skill", "read_skill_reference"],
+  "assets": []
+}

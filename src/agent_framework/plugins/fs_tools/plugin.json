@@ -1,0 +1,10 @@
+{
+  "name": "fs_tools",
+  "version": "0.1.0",
+  "description": "文件系统工具组：read_file / write_file / edit_file / list_dir / grep（路径沙箱 + 输出截断）",
+  "entry": "plugin.py",
+  "enabled": true,
+  "author": "harness",
+  "tools": ["read_file", "write_file", "edit_file", "list_dir", "grep"],
+  "assets": []
+}

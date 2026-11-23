@@ -39,10 +39,22 @@ from agent_framework.llm.openai_compat import OpenAICompatProvider
 from agent_framework.log import logger
 from agent_framework.plugins.fs_tools import FsTools
 from agent_framework.plugins.host import PluginHost
+from agent_framework.plugins.loader import (
+    PluginLoaderError,
+    PluginManifest,
+    load_plugins,
+)
 from agent_framework.plugins.repeat_tool_reminder import RepeatToolReminder
 from agent_framework.plugins.shell_tools import ShellTools
 from agent_framework.plugins.skill_tools import SkillTools
 from agent_framework.plugins.web_tools import WebTools
+from agent_framework.render import (
+    render_events,
+    render_events_json,
+    render_tool_result,
+    render_tool_started,
+    supports_color,
+)
 from agent_framework.session_log import SessionLog
 from agent_framework.subagent import SubagentTools
 from agent_framework.system_prompt import SystemPromptProvider
@@ -69,6 +81,8 @@ class App:
         model: str,
         provider: str = "openai",
         models_file: Path | None = None,
+        plugins_dir: Path | None = None,
+        color: bool = True,
     ) -> None:
         self.ctx = Context()
         ctx = self.ctx
@@ -106,17 +120,70 @@ class App:
         ctx.set_service("tools", self.registry)
         self.host = PluginHost(ctx)
 
-        self.host.mount(FsTools(workspace))
-        self.host.mount(ShellTools(workspace))
-        self.host.mount(WebTools())
+        # 插件元数据登记（/plugins 展示用；内置插件读包内 plugin.json）
+        self._manifests: dict[str, PluginManifest] = {}
+        self._external: set[str] = set()
+        self._color = color
+        self._plugins_dir = plugins_dir
+        self._pending_plugins = []  # 外部插件（待异步装载，repl/run_once 开场执行）
+        self._load_warnings: list[str] = []
+
+        self._mount_builtin(FsTools(workspace))
+        self._mount_builtin(ShellTools(workspace))
+        self._mount_builtin(WebTools())
         self.host.mount(ToolGuards({"run_command": "allow"}, audit=False))
-        self.host.mount(RepeatToolReminder())
+        self._mount_builtin(RepeatToolReminder())
         if skills_dir and Path(skills_dir).is_dir():
-            self.host.mount(SkillTools(skills_dir))
+            self._mount_builtin(SkillTools(skills_dir))
         self.session_log: SessionLog | None = None
         self.agent: Agent | None = None
         self.sessions_dir = sessions_dir
         self.workspace = workspace
+        # 外部插件扫描放在 workspace/sessions_dir 就绪之后（config 要用到）
+        self._collect_external_plugins(plugins_dir)
+
+    def _mount_builtin(self, plugin) -> None:
+        """装载内置插件并登记包内 plugin.json 元数据（有则登记）。"""
+        self.host.mount(plugin)
+        name = getattr(plugin, "name", "")
+        manifest_path = Path(__file__).parent / "plugins" / name / "plugin.json"
+        if manifest_path.is_file():
+            try:
+                self._manifests[name] = PluginManifest.load(manifest_path.parent)
+            except PluginLoaderError as exc:
+                self._load_warnings.append(f"内置插件 {name} 清单读取失败: {exc}")
+
+    def _collect_external_plugins(self, plugins_dir: Path | None) -> None:
+        """扫描外部插件目录，把 enabled 插件收进待装载队列（异步装载在启动时）。"""
+        if not plugins_dir:
+            return
+        config = {
+            "workspace": str(self.workspace),
+            "sessions_dir": str(self.sessions_dir),
+        }
+        try:
+            loaded, failed = load_plugins(plugins_dir, config)
+        except PluginLoaderError as exc:
+            self._load_warnings.append(f"插件目录扫描失败: {exc}")
+            return
+        for item in loaded:
+            self._pending_plugins.append(item)
+        for name, reason in failed:
+            self._load_warnings.append(f"外部插件 {name} 装载失败: {reason}")
+
+    async def mount_external_plugins(self) -> None:
+        """装载扫描到的外部插件（amount 对同步/异步插件都兼容）。"""
+        pending, self._pending_plugins = self._pending_plugins, []
+        for item in pending:
+            try:
+                await self.host.amount(item.plugin)
+            except Exception as exc:
+                self._load_warnings.append(
+                    f"外部插件 {item.manifest.name} 装载失败: {type(exc).__name__}: {exc}"
+                )
+                continue
+            self._manifests[item.manifest.name] = item.manifest
+            self._external.add(item.manifest.name)
 
     def _load_agents_md(self, workspace: Path) -> str | None:
         """读 AGENTS.md（cwd 优先，其次 workspace）；不存在/为空返回 None。"""
@@ -168,13 +235,40 @@ class App:
         )
 
     def cmd_plugins(self) -> str:
-        mounted = self.host.mounted
-        return f"插件数: {len(mounted)}\n" + "\n".join(f"  - {n}" for n in mounted)
+        names = self.host.mounted
+        lines = [f"插件数: {len(names)}"]
+        for name in names:
+            manifest = self._manifests.get(name)
+            if manifest is None:
+                # 无清单登记（核心包插件）：只显示名字
+                lines.append(f"  - {name}")
+                continue
+            origin = "外部" if name in self._external else "内置"
+            lines.append(
+                f"  - {manifest.name} {manifest.version} [{origin}] {manifest.description}"
+            )
+            if manifest.tools:
+                lines.append(f"      工具: {', '.join(manifest.tools)}")
+            if manifest.assets:
+                lines.append(
+                    f"      资源: "
+                    + ", ".join(
+                        f"{a.get('name', '?')}({a.get('type', '?')})" for a in manifest.assets
+                    )
+                )
+        if self._plugins_dir:
+            lines.append(f"外部插件目录: {self._plugins_dir}")
+        return "\n".join(lines)
 
-    def cmd_events(self) -> str:
+    def cmd_events(self, arg: str = "") -> str:
+        """事件审计：默认树状人类可读视图；``/events json`` 看原始 JSONL。"""
         assert self.session_log is not None
-        lines = [f"{e.seq:>3} {e.type} {getattr(e, 'tool_name', '')}".rstrip() for e in self.session_log.events()]
-        return f"事件数: {len(lines)}\n" + "\n".join(lines)
+        events = self.session_log.events()
+        if arg.strip().lower() in ("json", "--json"):
+            rendered = render_events_json(events)
+            return f"事件数: {len(events)}\n{rendered}"
+        body = render_events(events, color=self._color)
+        return f"事件数: {len(events)}  会话: {self.session_log.session_id}\n{body}"
 
     def cmd_agents(self) -> str:
         if self._agents_md_text:
@@ -417,22 +511,50 @@ class App:
 async def run_once(app: App, prompt: str, plain: bool) -> str:
     """headless：一轮问答后返回。"""
     app.new_session()
+    await app.mount_external_plugins()
     assert app.agent is not None
 
     if plain:
         return await app.agent.run_turn(prompt)
 
-    async def on_stream(chunk):
-        if getattr(chunk, "type", "") == "text":
-            print(chunk.text, end="", flush=True)
-
-    disposer = app.ctx.on("assistant/stream", on_stream)
+    disposers = _install_live_display(app, color=app._color)
     try:
         answer = await app.agent.run_turn(prompt)
     finally:
-        disposer()
+        for disposer in disposers:
+            disposer()
     print()  # 流结束后换行
     return answer
+
+
+def _install_live_display(app: App, *, color: bool) -> list:
+    """订阅实时过程事件：文本流 + 工具调用/结果单行显示。
+
+    行中状态跟踪：助手文本流打印后行未结束，工具行前补一个换行，
+    避免工具行粘在半截正文后面；连续工具行之间则不空行。
+    """
+    stream_active = False
+
+    async def on_stream(chunk) -> None:
+        nonlocal stream_active
+        if getattr(chunk, "type", "") == "text":
+            stream_active = True
+            print(chunk.text, end="", flush=True)
+
+    async def on_tool_started(payload: dict) -> None:
+        nonlocal stream_active
+        prefix = "\n" if stream_active else ""
+        stream_active = False
+        print(f"{prefix}{render_tool_started(payload, color=color)}", flush=True)
+
+    async def on_tool_result(payload: dict) -> None:
+        print(render_tool_result(payload, color=color), flush=True)
+
+    return [
+        app.ctx.on("assistant/stream", on_stream),
+        app.ctx.on("tool/started", on_tool_started),
+        app.ctx.on("tool/result", on_tool_result),
+    ]
 
 
 def _welcome(app: App) -> str:
@@ -449,20 +571,19 @@ async def repl(app: App, plain: bool, session_id: str | None) -> None:
         print(f"已恢复会话 {session_id}（{len(events)} 个事件）")
     else:
         app.new_session()
+    await app.mount_external_plugins()
+    for warning in app._load_warnings:
+        print(f"[插件] ⚠ {warning}")
     print(_welcome(app))
 
-    stream_disposer = None
+    disposers: list = []
     if not plain:
-        async def on_stream(chunk):
-            if getattr(chunk, "type", "") == "text":
-                print(chunk.text, end="", flush=True)
-        stream_disposer = app.ctx.on("assistant/stream", on_stream)
+        disposers = _install_live_display(app, color=app._color)
 
     commands = {
         "/help": lambda: _HELP,
         "/tools": app.cmd_tools,
         "/plugins": app.cmd_plugins,
-        "/events": app.cmd_events,
         "/sessions": app.cmd_sessions,
     }
 
@@ -495,6 +616,10 @@ async def repl(app: App, plain: bool, session_id: str | None) -> None:
         if line == "/agents":
             print(app.cmd_agents())
             continue
+        if line.startswith("/events"):
+            parts = line.split(maxsplit=1)
+            print(app.cmd_events(parts[1] if len(parts) > 1 else ""))
+            continue
         if line in commands:
             print(commands[line]())
             continue
@@ -515,16 +640,16 @@ async def repl(app: App, plain: bool, session_id: str | None) -> None:
             logger.exception("turn 失败")
             print(f"[出错] {type(exc).__name__}: {exc}")
 
-    if stream_disposer is not None:
-        stream_disposer()
+    for disposer in disposers:
+        disposer()
     await app.shutdown()
 
 
 _HELP = """可用命令:
   /help      显示本帮助
   /tools     列出装载的工具
-  /plugins   列出装载的插件
-  /events    查看当前会话事件序列（审计）
+  /plugins   列出装载的插件（名称/版本/内置或外部/工具清单）
+  /events    查看当前会话事件序列（树状人类可读；/events json 看原始 JSONL）
   /sessions  列出历史会话（带序号/时间/事件数/首句预览）
   /resume N  恢复第 N 号历史会话（也可用 /resume <会话id>）
   /model     查看/切换模型（无参列出，/model <模型名|配置名> 切换）
@@ -555,7 +680,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--base-url", default=None,
                         help="LLM 基址（取 LLM_BASE_URL；openai 兜底 127.0.0.1:10000/v1；ollama 必须显式指定）")
     parser.add_argument("--models-file", default=None, help="多套模型配置文件（默认 项目根/models.json）")
-    parser.add_argument("--plain", action="store_true", help="关闭流式逐字打印")
+    parser.add_argument("--plugins-dir", default=None,
+                        help="外部插件目录：每个子目录一个插件（plugin.json + plugin.py），装载=执行其代码")
+    parser.add_argument("--plain", action="store_true", help="关闭流式逐字打印与实时过程显示")
     return parser.parse_args(argv)
 
 
@@ -597,6 +724,8 @@ def main(argv: list[str] | None = None) -> None:
         model=model,
         provider=provider_kind,
         models_file=Path(args.models_file) if args.models_file else None,
+        plugins_dir=Path(args.plugins_dir) if args.plugins_dir else None,
+        color=supports_color() and not args.plain,
     )
 
     if args.prompt:

@@ -1,0 +1,10 @@
+{
+  "name": "repeat_tool_reminder",
+  "version": "0.1.0",
+  "description": "防死循环提醒插件：按 (工具名, 规范化参数) 统计连续相同调用，命中阈值注入系统提醒（只提醒不否决）",
+  "entry": "plugin.py",
+  "enabled": true,
+  "author": "harness",
+  "tools": [],
+  "assets": []
+}

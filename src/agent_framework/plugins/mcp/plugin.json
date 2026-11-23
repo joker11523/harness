@@ -1,0 +1,10 @@
+{
+  "name": "mcp",
+  "version": "0.1.0",
+  "description": "MCP stdio 客户端插件：连接 MCP server，远端工具映射为 <server>__<tool> 注册进本地工具表（异步插件）",
+  "entry": "plugin.py",
+  "enabled": true,
+  "author": "harness",
+  "tools": [],
+  "assets": []
+}

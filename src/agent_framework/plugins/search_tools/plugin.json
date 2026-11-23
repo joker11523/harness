@@ -1,0 +1,10 @@
+{
+  "name": "search_tools",
+  "version": "0.1.0",
+  "description": "web_search：驱动无头浏览器到搜索引擎取结构化结果（默认 cn.bing.com），支持共享或自建 playwright server",
+  "entry": "plugin.py",
+  "enabled": true,
+  "author": "harness",
+  "tools": ["web_search"],
+  "assets": []
+}

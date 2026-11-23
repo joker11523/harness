@@ -31,16 +31,25 @@ deepseek-harness-python/
 │   ├── system_prompt.py        # prompt 段 + 工具 schema 组装
 │   ├── tools.py                # 工具注册表 + 守卫执行管线
 │   ├── events.py               # 事件类型定义（pydantic）
+│   ├── render.py               # 事件显示渲染层：/events 树状视图 + 实时过程行
 │   └── llm/
 │       ├── __init__.py
 │       ├── base.py             # LLMProvider Protocol（流式）
 │       └── openai_compat.py    # OpenAI / DeepSeek 兼容实现（httpx）
 ├── src/agent_framework/plugins/
-│   ├── __init__.py
 │   ├── protocol.py             # 插件协议（load/effect/setup）
-│   ├── skill.py                # skill 插件装载器
-│   └── mcp.py                  # MCP 插件装载器
-├── plugins/                    # 第三方插件目录（可配置装载）
+│   ├── host.py                 # 插件宿主：mount/unmount 生命周期
+│   ├── loader.py               # 文件夹插件装载器：清单解析 + 目录发现 + 入口解析
+│   ├── fs_tools/               # 每个插件一个文件夹（对齐开源插件生态）
+│   │   ├── plugin.json         # 清单：name/version/description/entry/enabled/tools/assets
+│   │   ├── plugin.py           # 入口：插件实现
+│   │   ├── __init__.py         # 兼容层：re-export（旧 import 路径不变）
+│   │   ├── README.md           # 插件文档
+│   │   └── assets/              # 前端/静态资源（登记进清单，未来 Web 前端直接读）
+│   ├── shell_tools/            # ……同构：web_tools / search_tools / skill_tools /
+│   ├── mcp/                    #   memory_core / monotonic_guards / repeat_tool_reminder
+│   └── ...
+├── plugins/                    # 第三方外部插件目录（--plugins-dir 指向，同构装载）
 ├── tests/
 ├── examples/                   # 可跑的最小 demo
 └── TODO.md
@@ -113,6 +122,31 @@ class ToolResult(SessionEvent):  type: Literal["tool/result"] ...
 - `project_history()`：由日志重建发给模型的 history（保证**模型可见 ⟺ 已记录**）。
 
 **持久化**：`session/<id>.jsonl`，写入即 append，读时逐行解析。
+
+### 2.1 事件显示渲染（`render.py`）
+
+日志是唯一真相，显示只是投影：渲染层纯函数、不改状态、不反向影响日志。
+
+- **树状审计视图**（`render_events`，`/events`）：按 轮次 → 步骤 分组缩进，
+  每条事件一行语义化摘要（用户/助手说了什么、工具带什么参数、结果如何、耗时多少），
+  末尾统计（轮/步/调用/失败）。`/events json` 看原始 JSONL 保底。
+- **实时过程行**（`render_tool_started` / `render_tool_result`）：turn 进行中把
+  每次工具调用/结果即时打成一行（REPL 能看到 agent 在干什么）。订阅
+  `tool/started` / `tool/result` 总线事件（agent_loop 在落日志之后 emit）。
+
+```
+▶ 轮次 1 · 19:30:34 · t1795433434273 ──────────
+│ 用户    帮我看看目录
+│ ○ 步骤 1 · 15ms
+│ 助手    我看一下目录。
+│   → 调用  list_dir(path=".")
+│   ✓ 完成  list_dir · . · 2 条目 · 1ms
+│ ○ 步骤 2 · 5ms
+│ 助手    目录里有 hello.txt 和 src。
+└─ 结束 · 2 步 · 1 次工具调用 · 24ms
+
+统计: 1 轮 · 2 步 · 1 次工具调用
+```
 
 ### 3. LLM 适配器缝（`llm/base.py`）
 
@@ -209,9 +243,40 @@ class Plugin:
         ...
 ```
 
-- **skill 插件**（`skill.py`）：扫描目录下的 `SKILL.md` + `SKILL.yaml`，解析为结构化指令，注册为"技能工具"（暴露给模型的调用入口）。按目录扫描装载。
-- **MCP 插件**（`mcp.py`）：连接 stdio / HTTP 的 MCP server（JSON-RPC），把远端工具映射成本地 `ToolSpec` 注册进 `ToolRegistry`。
+- **skill 插件**（`skill_tools/`）：扫描目录下的 `SKILL.md` + `SKILL.yaml`，解析为结构化指令，注册为"技能工具"（暴露给模型的调用入口）。按目录扫描装载。
+- **MCP 插件**（`mcp/`）：连接 stdio / HTTP 的 MCP server（JSON-RPC），把远端工具映射成本地 `ToolSpec` 注册进 `ToolRegistry`。
 - **配置开关**：每个插件 `enabled(config)` 决定是否装载（做成可配置开关，不做硬编码，符合你的偏好）。
+
+### 4.1 文件夹插件规范（`plugins/loader.py`）
+
+每个插件 = 一个文件夹，最小必备 = `plugin.json`（清单）+ 入口文件（默认 `plugin.py`）：
+
+```json
+// plugin.json 契约
+{
+  "name": "fs_tools",        // 必填：插件唯一标识（建议与目录名一致）
+  "version": "0.1.0",       // 必填
+  "description": "一句话",   // 必填
+  "entry": "plugin.py",     // 可选：入口文件，默认 plugin.py
+  "enabled": true,           // 可选：开关，false 则整目录跳过
+  "tools": ["read_file"],   // 可选：工具名清单（展示用）
+  "assets": [                // 可选：前端/静态资源（未来 Web 前端直接读）
+    {"name": "panel", "path": "assets/panel.html", "type": "text/html"}
+  ]
+}
+```
+
+入口支持三种形态（按优先级）：
+1. 模块级 `create_plugin(config) -> Plugin` 工厂（**外部插件推荐**，构造参数从 config 取）；
+2. 模块级 `PLUGIN` 实例；
+3. 满足 Plugin 协议的类（自动无参实例化）。
+
+外部插件装载：CLI `--plugins-dir <目录>` 扫描其下所有含 `plugin.json` 的子目录，
+enabled 的逐个装载（单个失败不炸整批，进警告）；安全语义同 `pip install`——
+装载即执行其代码，只指向你信任的目录。
+
+内置插件同样按文件夹组织，且 `__init__.py` re-export 公共符号——旧的
+`from agent_framework.plugins.fs_tools import FsTools` 路径完全不变。
 
 ---
 

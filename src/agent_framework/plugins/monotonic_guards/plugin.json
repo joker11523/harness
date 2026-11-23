@@ -1,0 +1,10 @@
+{
+  "name": "monotonic_guards",
+  "version": "0.1.0",
+  "description": "单调守卫插件：策略只许否决/放行，按原始调用身份评估，一旦拒绝直接短路整条 tools/pre-execute 瀑布",
+  "entry": "plugin.py",
+  "enabled": true,
+  "author": "harness",
+  "tools": [],
+  "assets": []
+}

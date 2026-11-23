@@ -1,0 +1,10 @@
+{
+  "name": "shell_tools",
+  "version": "0.1.0",
+  "description": "命令执行工具 run_command：cwd 锁定 workspace，超时杀进程，输出截断，记审计日志",
+  "entry": "plugin.py",
+  "enabled": true,
+  "author": "harness",
+  "tools": ["run_command"],
+  "assets": []
+}

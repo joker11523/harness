@@ -1,0 +1,10 @@
+{
+  "name": "memory_core",
+  "version": "0.1.0",
+  "description": "TencentDB MemoryCore（v2 网关）记忆后端：remember / recall 走 L0 会话沉溺与检索，隔离三元组构造传参",
+  "entry": "plugin.py",
+  "enabled": true,
+  "author": "harness",
+  "tools": [],
+  "assets": []
+}

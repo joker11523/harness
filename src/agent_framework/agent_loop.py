@@ -225,6 +225,13 @@ class Agent:
         # 先记模型的决定（决定先于执行，日志顺序也先于执行）
         log.append(ToolCall(session_id=sid, call_id=call.id, tool_name=call.name, args=args))
 
+        # 通知观察者：工具调用即将开始（实时显示层订阅；落日志在先，观察在后）
+        await self._ctx.emit(
+            "tool/started",
+            {"call_id": call.id, "tool_name": call.name, "args": args},
+        )
+        started_at = time.perf_counter()
+
         # 守卫：执行前决策（放行可改写参数；拒绝返回原因字符串）
         # original_* 保留调用方原始身份：单调守卫据此评估策略，避免被上游改写绕过。
         decision = await self._ctx.emit_waterfall(
@@ -291,7 +298,20 @@ class Agent:
                 is_error=is_error,
             )
         )
-        await self._ctx.emit("tool/result", result)
+        # 观察事件：dict payload 带全量字段（含耗时），供实时显示/审计层订阅。
+        # 注意这是 ctx 总线事件，与上面的 tool/result 落日志事件同名不同构——
+        # 日志事件是唯一真相，总线事件只是广播。
+        await self._ctx.emit(
+            "tool/result",
+            {
+                "call_id": call.id,
+                "tool_name": call.name,
+                "args": args,
+                "result": value,
+                "is_error": is_error,
+                "duration": time.perf_counter() - started_at,
+            },
+        )
 
         # 守卫/插件注入的附加上下文：必须排在工具结果之后进入模型历史，
         # 否则会打断 assistant(tool_calls) → tool(result) 的相邻配对（对齐 dsh additionalContexts）。
