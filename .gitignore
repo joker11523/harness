@@ -1,4 +1,4 @@
-# 密钥与本地配置（切勿提交，含明文 API key）
+﻿# 密钥与本地配置（切勿提交，含明文 API key）
 models.json
 .env
 .env.*
@@ -7,7 +7,7 @@ models.json
 sessions/
 workspace/
 logs/
-memory/
+/memory/
 .temp/
 
 # IDE / 编辑器
