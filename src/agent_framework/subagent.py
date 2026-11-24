@@ -21,8 +21,9 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import subprocess
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 
 from agent_framework import Context
 from agent_framework.agent_loop import Agent
@@ -76,12 +77,18 @@ class SubagentTools:
         parent_session_id: str,
         max_steps: int = 10,
         max_result_chars: int = _MAX_RESULT_CHARS,
+        git_root: str | Path | None = None,
+        workspace_rebuilder: "Callable[[Path], Iterable] | None" = None,
     ) -> None:
         self._sessions_dir = Path(sessions_dir)
         self._sessions_dir.mkdir(parents=True, exist_ok=True)
         self._parent_session_id = parent_session_id
         self._max_steps = max_steps
         self._max_result_chars = max_result_chars
+        # E2 worktree 隔离：git 仓库根 + 目录型插件重建器（由装配方注入，
+        # 内核不认识具体插件；不传则 worktree 模式不可用）
+        self._git_root = Path(git_root).resolve() if git_root else None
+        self._workspace_rebuilder = workspace_rebuilder
         self._counter = itertools.count(1)
         # E1：后台子代理登记（async 派发 / send 追加对话 / dispose 取消）
         self._agents: dict[str, dict] = {}
@@ -124,8 +131,11 @@ class SubagentTools:
             mode = args.get("mode") or "sync"
             if mode not in ("sync", "async"):
                 raise ValueError(f"mode 只支持 sync/async，收到 {mode!r}")
+            isolation = args.get("isolation") or "none"
+            if isolation not in ("none", "worktree"):
+                raise ValueError(f"isolation 只支持 none/worktree，收到 {isolation!r}")
 
-            agent_id, sub_ctx, log, agent = self._spawn(parent_ctx)
+            agent_id, sub_ctx, log, agent = self._spawn(parent_ctx, isolation)
 
             if mode == "async":
                 # E1 异步：后台派发，工具立即返回
@@ -238,8 +248,15 @@ class SubagentTools:
             "answer": answer,
         })
 
-    def _spawn(self, parent_ctx) -> tuple[str, Context, SessionLog, Agent]:
-        """构造一个子代理（干净上下文）；sync/async 共用。"""
+    def _spawn(self, parent_ctx, isolation: str = "none") -> tuple[str, Context, SessionLog, Agent]:
+        """构造一个子代理（干净上下文）；sync/async 共用。
+
+        isolation="worktree"（E2）：先 git worktree add 独立目录，
+        子表不复用母表（工具闭包的 workspace root 指向母目录，复制无意义），
+        而是用 workspace_rebuilder 在子 ctx 上重建目录型插件。
+        产物（worktree 目录与分支）保留不自动删除——删除是破坏性动作，
+        由调用方确认后手动清理或合并。
+        """
         llm = parent_ctx.get_service("llm")
         sub_prompt = self._derive_prompt(parent_ctx)
 
@@ -247,18 +264,52 @@ class SubagentTools:
         agent_id = f"{self._parent_session_id}-sub{sub_no}"
         log = SessionLog(session_id=agent_id, logdir_path=str(self._sessions_dir))
 
-        # 能力共享：llm 复用主装配；system_prompt 用子专属身份派生；
-        # 工具复制主表（去 subagent / subagent_send，防递归）
         sub_ctx = Context()
         sub_ctx.set_service("llm", llm)
         sub_ctx.set_service("system_prompt", sub_prompt)
-        child_registry = self._child_registry(parent_ctx)
-        if child_registry is not None:
-            sub_ctx.set_service("tools", child_registry)
         sub_ctx.set_service("compaction", Compactor(sub_ctx, log))
+
+        if isolation == "worktree":
+            worktree_dir = self._make_worktree(agent_id)
+            child_registry = ToolRegistry(_StandaloneCtx())
+            # 先注册子表，再跑重建器（插件 setup 内部会 get_service("tools")）
+            sub_ctx.set_service("tools", child_registry)
+            for plugin in self._workspace_rebuilder(worktree_dir):
+                plugin.setup(sub_ctx)
+        else:
+            child_registry = self._child_registry(parent_ctx)
+            if child_registry is not None:
+                sub_ctx.set_service("tools", child_registry)
 
         agent = Agent(sub_ctx, log, max_steps=self._max_steps)
         return agent_id, sub_ctx, log, agent
+
+    def _make_worktree(self, agent_id: str) -> Path:
+        """git worktree add 独立目录 + 分支；返回 worktree 路径。"""
+        if self._git_root is None:
+            raise ValueError("worktree 隔离需要 SubagentTools(git_root=<仓库根>)")
+        if self._workspace_rebuilder is None:
+            raise ValueError(
+                "worktree 隔离需要 workspace_rebuilder（给定目录 → 目录型插件列表，"
+                "由装配方注入，如 lambda d: [FsTools(d), ShellTools(d)]）"
+            )
+
+        worktree_dir = self._sessions_dir.parent / "worktrees" / agent_id
+        if worktree_dir.exists():
+            raise ValueError(f"worktree 目录已存在：{worktree_dir}")
+        branch = f"wt/{agent_id}"
+
+        result = subprocess.run(
+            ["git", "-C", str(self._git_root),
+             "worktree", "add", "-b", branch, str(worktree_dir)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"git worktree add 失败（分支 {branch}）：{result.stderr.strip()[:300]}"
+            )
+        logger.info("[subagent] worktree 就绪：{}（分支 {}）", worktree_dir, branch)
+        return worktree_dir
 
     @staticmethod
     def _derive_prompt(parent_ctx) -> SystemPromptProvider:
@@ -318,6 +369,15 @@ class SubagentTools:
                         "type": "string",
                         "enum": ["sync", "async"],
                         "description": "sync=等待结果（默认）；async=后台执行，立即返回 agent_id",
+                    },
+                    "isolation": {
+                        "type": "string",
+                        "enum": ["none", "worktree"],
+                        "description": (
+                            "none=默认，与母代理共享工具与 workspace；"
+                            "worktree=git worktree 独立目录+分支，并行写同一仓库时必选，"
+                            "产物保留在 worktree 分支上不自动删除"
+                        ),
                     },
                 },
                 "required": ["task"],
