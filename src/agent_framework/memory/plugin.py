@@ -32,12 +32,14 @@ class MemoryPlugin:
         auto_recall: bool = True,
         recall_top_k: int = 3,
         memory_label: str = "记忆",
+        max_context_chars: int = 40_000,
     ) -> None:
         self._backend = backend
         self._auto_remember = auto_remember
         self._auto_recall = auto_recall
         self._recall_top_k = recall_top_k
         self._label = memory_label
+        self._max_context_chars = max_context_chars
         self._ctx = None
 
     # ------------------------------------------------------------------
@@ -80,8 +82,26 @@ class MemoryPlugin:
         if not hits:
             return
         lines = [f"## 相关{self._label}（自动召回，仅供参考）"]
+        # C1 体积预算：按预算截断（hits 已按相关度排序，保高相关），
+        # 超限告警 + 显式说明，绝不静默丢弃
+        budget = max(int(self._max_context_chars), 0)
+        used = len(lines[0])
+        dropped = 0
         for hit in hits:
-            lines.append(f"- {hit['text']}")
+            line = f"- {hit['text']}"
+            if used + len(line) + 1 > budget:
+                dropped += 1
+                continue
+            lines.append(line)
+            used += len(line) + 1
+        if dropped:
+            lines.append(
+                f"（另有 {dropped} 条因超过注入预算未展示，可用 memory_search 工具查询）"
+            )
+            logger.warning(
+                "[memory] 召回注入超预算：{dropped} 条被截断（预算 {budget} 字符）",
+                dropped=dropped, budget=budget,
+            )
         _set_context_section(self, lines)
 
     async def _on_turn_finished(self, payload: dict) -> None:
