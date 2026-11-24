@@ -105,12 +105,13 @@ def test_subagent_delegation_roundtrip(env):
     assert result.is_error is False
     assert "子任务完成" in str(result.result)
 
-    # 子会话独立落盘
-    sub_files = list((env.sessions and __import__("pathlib").Path(env.sessions)).glob("main-sub*.jsonl"))
-    assert len(sub_files) == 1
+    # 子会话独立落库（sessions.db 中存在 main-sub 开头的独立会话）
+    sub_ids = [s["id"] for s in SessionLog.list_sessions(env.sessions)
+               if s["id"].startswith("main-sub")]
+    assert len(sub_ids) == 1
 
     # 母子会话各自可 replay
-    sub_log = SessionLog(session_id=sub_files[0].stem, logdir_path=env.sessions)
+    sub_log = SessionLog(session_id=sub_ids[0], logdir_path=env.sessions)
     sub_events = sub_log.replay()
     assert any(e.type == "user/message" and "示例文本" in e.content for e in sub_events)
 

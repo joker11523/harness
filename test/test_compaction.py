@@ -207,9 +207,12 @@ def test_projection_survives_replay_after_compaction(tmp_path):
 # 事件解析
 # ---------------------------------------------------------------------------
 
-def test_context_compacted_event_parses_from_jsonl(tmp_path):
+def test_context_compacted_event_parses_from_sqlite(tmp_path):
     """context/compacted 事件可判别解析（判别联合体三处齐全）。"""
+    import sqlite3
+
     from agent_framework.events import EVENT_ADAPTER
+    from agent_framework.session_log import SESSION_DB_FILENAME
 
     env = make_env(
         tmp_path,
@@ -225,9 +228,12 @@ def test_context_compacted_event_parses_from_jsonl(tmp_path):
     run(env.agent.run_turn("q2"))
     run(env.agent.run_turn("q3"))     # 触发压缩
 
-    with open(env.log.jsonl_path, "r", encoding="utf-8") as f:
-        lines = [l for l in f.read().splitlines() if l.strip()]
-    parsed_types = {type(EVENT_ADAPTER.validate_json(line)).__name__ for line in lines}
+    conn = sqlite3.connect(str(tmp_path / SESSION_DB_FILENAME))
+    payloads = [row[0] for row in conn.execute(
+        "SELECT payload FROM events WHERE session_id = 's1' ORDER BY seq"
+    )]
+    conn.close()
+    parsed_types = {type(EVENT_ADAPTER.validate_json(p)).__name__ for p in payloads}
     assert "ContextCompacted" in parsed_types
 
 
