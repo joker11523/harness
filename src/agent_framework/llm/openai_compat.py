@@ -29,6 +29,7 @@ from agent_framework.llm.base import (
     TextDelta,
     ToolCallChunk,
 )
+from agent_framework.log import logger
 
 _DEFAULT_TIMEOUT = httpx.Timeout(120.0, connect=10.0)
 
@@ -73,6 +74,8 @@ class OpenAICompatProvider:
         *,
         first_byte_timeout: float = 30.0,
         stall_timeout: float = 60.0,
+        max_retries: int = 2,
+        retry_backoff_base: float = 0.5,
     ) -> None:
         self.model_name = model_name
         self.base_url = base_url.rstrip("/")
@@ -82,6 +85,9 @@ class OpenAICompatProvider:
         # F1 看门狗：首字节超时 / 流中停顿超时（秒）
         self._first_byte_timeout = max(float(first_byte_timeout), 0.0)
         self._stall_timeout = max(float(stall_timeout), 0.0)
+        # F3 重试账本：建流阶段失败重试（指数退避）
+        self._max_retries = max(int(max_retries), 0)
+        self._retry_backoff_base = max(float(retry_backoff_base), 0.0)
         # 本机/内网地址必须绕过系统代理（如 Clash），否则请求被劫持导致 502
         host = urlparse(base_url).hostname or ""
         self._trust_env = host not in ("localhost", "127.0.0.1", "::1")
@@ -93,7 +99,11 @@ class OpenAICompatProvider:
     async def stream(self, request: LLMRequest) -> AsyncIterator[LLMChunk]:
         """发起流式请求，把 SSE 翻译成协议 chunk。
 
-        失败一律上抛（fail loud）：非 2xx、无法解析的行、连接错误。
+        失败分级（fail loud）：
+        - 建立流阶段（连接/超时/5xx）：F3 指数退避重试，超限上抛；
+        - 4xx（鉴权/参数错）：不重试立即抛；
+        - 流已建立后的停顿：F1 看门狗抛 StreamStallError（不重试——
+          已产出内容重试会重复输出）。
         """
         payload = self._build_payload(request)
         headers: dict[str, str] = {}
@@ -103,62 +113,116 @@ class OpenAICompatProvider:
         url = f"{self.base_url}/chat/completions"
         accumulator = _ToolCallAccumulator()
 
-        async with httpx.AsyncClient(
+        client = httpx.AsyncClient(
             transport=self._transport,
             trust_env=self._trust_env,
             timeout=_DEFAULT_TIMEOUT,
-        ) as client:
-            async with client.stream("POST", url, json=payload, headers=headers) as response:
-                if response.status_code >= 400:
-                    body = (await response.aread()).decode("utf-8", "replace")
-                    raise RuntimeError(
-                        f"LLM 请求失败 HTTP {response.status_code}: {body[:500]}"
-                    )
+        )
+        response = None
+        try:
+            response = await self._send_with_retry(client, url, payload, headers)
 
-                # F1 看门狗：逐行拉取，首字节阶段 / 流中阶段分别限时；
-                # 超时拖出 StreamStallError 而非永挂
-                sse = self._sse_lines(response)
-                got_first_chunk = False
-                while True:
-                    timeout = self._stall_timeout if got_first_chunk else self._first_byte_timeout
-                    if timeout <= 0:
-                        try:
-                            line = await sse.__anext__()
-                        except StopAsyncIteration:
-                            break
-                    else:
-                        try:
-                            line = await asyncio.wait_for(sse.__anext__(), timeout=timeout)
-                        except asyncio.TimeoutError as exc:
-                            raise StreamStallError(
-                                ("首字节超时：服务端 {} 秒内未返回任何流数据"
-                                 if not got_first_chunk else
-                                 "流中停顿超时：{} 秒无新数据").format(timeout),
-                                got_first_chunk=got_first_chunk,
-                            ) from exc
-                        except StopAsyncIteration:
-                            break
-                    got_first_chunk = True
-                    event = json.loads(line)
-                    choices = event.get("choices") or []
-                    if not choices:
-                        continue
-                    choice = choices[0]
-                    delta = choice.get("delta") or {}
+            # F1 看门狗：逐行拉取，首字节阶段 / 流中阶段分别限时；
+            # 超时拖出 StreamStallError 而非永挂
+            sse = self._sse_lines(response)
+            got_first_chunk = False
+            while True:
+                timeout = self._stall_timeout if got_first_chunk else self._first_byte_timeout
+                if timeout <= 0:
+                    try:
+                        line = await sse.__anext__()
+                    except StopAsyncIteration:
+                        break
+                else:
+                    try:
+                        line = await asyncio.wait_for(sse.__anext__(), timeout=timeout)
+                    except asyncio.TimeoutError as exc:
+                        raise StreamStallError(
+                            ("首字节超时：服务端 {} 秒内未返回任何流数据"
+                             if not got_first_chunk else
+                             "流中停顿超时：{} 秒无新数据").format(timeout),
+                            got_first_chunk=got_first_chunk,
+                        ) from exc
+                    except StopAsyncIteration:
+                        break
+                got_first_chunk = True
+                event = json.loads(line)
+                choices = event.get("choices") or []
+                if not choices:
+                    continue
+                choice = choices[0]
+                delta = choice.get("delta") or {}
 
-                    content = delta.get("content")
-                    if content:
-                        yield TextDelta(text=content)
+                content = delta.get("content")
+                if content:
+                    yield TextDelta(text=content)
 
-                    for piece in delta.get("tool_calls") or []:
-                        accumulator.feed(piece)
+                for piece in delta.get("tool_calls") or []:
+                    accumulator.feed(piece)
 
-                    finish_reason = choice.get("finish_reason")
-                    if finish_reason:
-                        # 先冲刷完整工具调用，再宣告结束
-                        for call in accumulator.flush():
-                            yield call
-                        yield Finish(reason=finish_reason)
+                finish_reason = choice.get("finish_reason")
+                if finish_reason:
+                    # 先冲刷完整工具调用，再宣告结束
+                    for call in accumulator.flush():
+                        yield call
+                    yield Finish(reason=finish_reason)
+        finally:
+            if response is not None:
+                await response.aclose()
+            await client.aclose()
+
+    # ------------------------------------------------------------------
+    # F3 重试账本：仅覆盖"建立流"阶段
+    # ------------------------------------------------------------------
+
+    async def _send_with_retry(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        payload: dict,
+        headers: dict[str, str],
+    ) -> httpx.Response:
+        """建立流式响应。可重试：连接错误/超时/5xx（指数退避）；4xx 立即抛。"""
+        last_error: Exception | None = None
+        for attempt in range(self._max_retries + 1):
+            request = client.build_request("POST", url, json=payload, headers=headers)
+            try:
+                response = await client.send(request, stream=True)
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_error = exc
+                if attempt >= self._max_retries:
+                    raise
+                await self._retry_backoff(attempt, exc)
+                continue
+
+            if 500 <= response.status_code < 600:
+                body = (await response.aread()).decode("utf-8", "replace")[:300]
+                await response.aclose()
+                last_error = RuntimeError(f"HTTP {response.status_code}: {body}")
+                if attempt >= self._max_retries:
+                    raise last_error
+                await self._retry_backoff(attempt, last_error)
+                continue
+
+            if response.status_code >= 400:
+                body = (await response.aread()).decode("utf-8", "replace")[:500]
+                await response.aclose()
+                raise RuntimeError(
+                    f"LLM 请求失败 HTTP {response.status_code}: {body}"
+                )
+
+            return response
+
+        raise last_error or RuntimeError("unreachable")
+
+    async def _retry_backoff(self, attempt: int, reason: Exception) -> None:
+        """指数退避 + 重试日志（账本）。"""
+        delay = self._retry_backoff_base * (2 ** attempt)
+        logger.debug(
+            "[llm] 建流失败，第 {} / {} 次重试（等待 {:.2f}s）: {}",
+            attempt + 1, self._max_retries, delay, reason,
+        )
+        await asyncio.sleep(delay)
 
     # ------------------------------------------------------------------
     # 便捷消费者（不是旁路：复用 stream 的同一条代码路径）

@@ -78,3 +78,113 @@ class TestF1StallWatchdog:
         texts = [c.text for c in chunks if c.type == "text"]
         assert "".join(texts) == "你好"
         assert chunks[-1].type == "finish"
+
+
+class TestF3RetryLedger:
+    """建流阶段重试：网络错/5xx 指数退避重试；4xx 不重试。"""
+
+    OK_BODY = sse(
+        '{"choices":[{"delta":{"content":"ok"}}]}',
+        '{"choices":[{"delta":{},"finish_reason":"stop"}]}',
+    )
+
+    def _fast_kwargs(self):
+        return dict(first_byte_timeout=1.0, retry_backoff_base=0.01)
+
+    def test_500_then_200_retries_and_succeeds(self):
+        """500 → 200：重试成功，共 2 次请求，chunks 正常。"""
+        calls = {"n": 0}
+
+        def handler(request):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return httpx.Response(500, content=b'{"error": "upstream boom"}')
+            return httpx.Response(200, content=self.OK_BODY)
+
+        provider = make_provider(httpx.MockTransport(handler), **self._fast_kwargs())
+
+        chunks = collect(provider.stream(REQ))
+
+        assert calls["n"] == 2
+        texts = [c.text for c in chunks if c.type == "text"]
+        assert texts == ["ok"]
+
+    def test_500_exhausts_retries_then_raises(self):
+        """持续 500：重试 max_retries 后上抛，不无限循环。"""
+        calls = {"n": 0}
+
+        def handler(request):
+            calls["n"] += 1
+            return httpx.Response(500, content=b"boom")
+
+        provider = make_provider(
+            httpx.MockTransport(handler), max_retries=2, **self._fast_kwargs()
+        )
+
+        with pytest.raises(RuntimeError, match="HTTP 500"):
+            collect(provider.stream(REQ))
+
+        assert calls["n"] == 3                     # 1 次原始 + 2 次重试
+
+    def test_401_no_retry(self):
+        """4xx（鉴权错）：不重试立即抛。"""
+        calls = {"n": 0}
+
+        def handler(request):
+            calls["n"] += 1
+            return httpx.Response(401, content=b'{"error": "invalid key"}')
+
+        provider = make_provider(httpx.MockTransport(handler), **self._fast_kwargs())
+
+        with pytest.raises(RuntimeError, match="HTTP 401"):
+            collect(provider.stream(REQ))
+
+        assert calls["n"] == 1                     # 没有重试
+
+    def test_connect_error_retries_then_succeeds(self):
+        """连接错误：重试后成功。"""
+        calls = {"n": 0}
+
+        def handler(request):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise httpx.ConnectError("connection refused")
+            return httpx.Response(200, content=self.OK_BODY)
+
+        provider = make_provider(httpx.MockTransport(handler), **self._fast_kwargs())
+
+        chunks = collect(provider.stream(REQ))
+
+        assert calls["n"] == 2
+        assert [c.text for c in chunks if c.type == "text"] == ["ok"]
+
+    def test_retry_logged(self):
+        """重试账本：日志可见重试次数与原因。"""
+        from agent_framework.log import logger
+
+        msgs: list[str] = []
+        sink_id = logger.add(lambda m: msgs.append(str(m)), level="DEBUG")
+        try:
+            def handler(request):
+                return httpx.Response(200, content=self.OK_BODY)
+
+            provider = make_provider(httpx.MockTransport(handler), **self._fast_kwargs())
+            collect(provider.stream(REQ))
+        finally:
+            logger.remove(sink_id)
+
+        assert not any("重试" in m for m in msgs)   # 成功路径无重试日志
+
+        msgs2: list[str] = []
+        sink_id2 = logger.add(lambda m: msgs2.append(str(m)), level="DEBUG")
+        try:
+            def handler2(request):
+                return httpx.Response(500, content=b"boom")
+
+            provider2 = make_provider(httpx.MockTransport(handler2), **self._fast_kwargs())
+            with pytest.raises(RuntimeError):
+                collect(provider2.stream(REQ))
+        finally:
+            logger.remove(sink_id2)
+
+        assert any("重试" in m for m in msgs2)      # 失败重试有账本记录
