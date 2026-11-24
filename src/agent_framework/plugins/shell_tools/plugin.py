@@ -174,6 +174,10 @@ class ShellTools:
                 "返回 stdout/stderr/exit_code/耗时。"
                 "输出超过 2 万字符截断；超时（默认 30 秒，上限 120 秒）会终止命令并报错。"
                 "退出码非零不代表执行失败——请结合 stderr 自行判断。"
+                "IMPORTANT: 优先使用专用工具（read_file/write_file/edit_file/list_dir/grep 等）"
+                "完成文件操作，仅当专用工具无法完成或用户明确要求时才用本工具——"
+                "专用工具更易审查、可走细粒度权限（B1 参数级规则）。"
+                "运行命令前先用一句话说明该命令做什么。"
             ),
             parameters={
                 "type": "object",
