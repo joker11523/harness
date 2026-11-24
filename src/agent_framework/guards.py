@@ -72,14 +72,18 @@ class ToolGuards:
 
     async def _pre_execute(self, payload: dict, next_fn):
         tool_name = payload.get("tool_name")
-        rule = self._rules.get(tool_name)
+        args = payload.get("args") or {}
+
+        # B1 参数级规则：从所有匹配的规则里选最高优先级的决策。
+        # 优先级：deny 精确 > deny 通配 > 非deny 精确 > 非deny 通配 > 工具名级
+        rule, matched_key = self._resolve_rule(tool_name, args)
 
         if rule is None or rule == "allow":
             return await next_fn(payload)
 
         if rule == "deny":
-            logger.warning("[guard] 拒绝工具 {!r}（策略 deny）", tool_name)
-            return f"tool '{tool_name}' 被策略禁止"
+            logger.warning("[guard] 拒绝工具 {!r}（命中规则 {!r}）", tool_name, matched_key)
+            return f"tool '{tool_name}' 被策略禁止（规则 {matched_key}）"
 
         # readonly 标记消费（ReadOnlyGuards 等上游插件设置）：
         # 已判定为只读的命令免审批直接放行；显式 deny 在上面已优先拦截，
@@ -115,6 +119,48 @@ class ToolGuards:
             return decision
         return f"tool '{tool_name}' 未获批准"
 
+    # ------------------------------------------------------------------
+    # B1 参数级规则解析
+    # ------------------------------------------------------------------
+
+    def _resolve_rule(self, tool_name: str, args: dict) -> tuple[Rule | None, str | None]:
+        """从规则表选出适用于本次调用的最高优先级规则。
+
+        规则键两种形态（对齐 Claude Code 的 ``Tool(pattern)`` 语义）：
+        - ``"run_command"``           工具名级（兼容原格式）
+        - ``"run_command(git log *)"`` 参数级 pattern
+          - ``git log *`` → 前缀通配，**空格强制词边界**（``git logx`` 不匹配）
+          - ``git log``    → 精确匹配
+        pattern 的匹配对象：command/cmd/script 字段，其次 path/file 字段。
+        """
+        subject = _extract_subject(args)
+        best_score = -1
+        best_rule: Rule | None = None
+        best_key: str | None = None
+
+        for key, candidate in self._rules.items():
+            if "(" in key and key.endswith(")"):
+                name, _, pattern = key[:-1].partition("(")
+                if name != tool_name:
+                    continue
+                if not _pattern_match(pattern, subject):
+                    continue
+                exact = "*" not in pattern
+                score = (4 if candidate == "deny" else 2) + (1 if exact else 0)
+            elif key == tool_name:
+                # 工具名级永远低于匹配到的参数级规则（参数级更具体；
+                # "deny 工具 + 参数级开口子放行" 是合法配置语义）
+                score = 1 if candidate == "deny" else 0
+            else:
+                continue
+
+            if score > best_score:
+                best_score = score
+                best_rule = candidate
+                best_key = key
+
+        return best_rule, best_key
+
     async def _post_execute(self, payload: dict, next_fn):
         if self._audit:
             logger.info(
@@ -125,3 +171,26 @@ class ToolGuards:
                 str(payload.get("result"))[:120],
             )
         return await next_fn(payload)
+
+
+def _extract_subject(args: dict) -> str | None:
+    """参数级 pattern 的匹配对象：命令字段优先，其次路径字段。"""
+    for key in ("command", "cmd", "script", "path", "file"):
+        value = args.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
+
+
+def _pattern_match(pattern: str, subject: str | None) -> bool:
+    """pattern 匹配：``xxx *`` 前缀（词边界）；无通配则精确相等。"""
+    if subject is None:
+        return False
+    if pattern.endswith(" *"):
+        prefix = pattern[:-2].rstrip()
+        return subject == prefix or subject.startswith(prefix + " ")
+    if "*" in pattern:
+        # 其余含 * 的写法（如 "git *"）：前缀词边界
+        prefix = pattern.split("*")[0].rstrip()
+        return subject == prefix or subject.startswith(prefix + " ")
+    return subject == pattern
