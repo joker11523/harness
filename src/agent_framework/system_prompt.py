@@ -14,8 +14,25 @@ class SystemPromptProvider:
     """持有若干提示段，按注册顺序拼接。"""
 
     def __init__(self, *sections: str) -> None:
+        self._identity: str | None = None
         self._sections: list[str] = [s for s in sections if s and s.strip()]
         self._context: str | None = None
+
+    def set_identity(self, text: str) -> None:
+        """设置身份段（置于提示最前，一身份一段）。
+
+        对齐 Claude Code 的身份变体设计（CLI / SDK / 子代理各有独立身份）。
+        子代理派生时构造新的 provider 并 set_identity，不复用母 provider。
+        """
+        self._identity = text if (text and text.strip()) else None
+
+    def fixed_sections(self) -> list[str]:
+        """返回固定段列表的副本（不含身份段与运行时上下文段）。
+
+        供子代理等派生场景"选择性继承"——运行时上下文（母会话的记忆召回）
+        不应泄漏给子代理。
+        """
+        return list(self._sections)
 
     def add_section(self, text: str) -> Callable[[], None]:
         """追加一段提示（空串忽略）；返回幂等 disposer 用于移除本段。
@@ -48,13 +65,17 @@ class SystemPromptProvider:
         self._context = text if (text and text.strip()) else None
 
     def build(self) -> str:
-        """拼成完整系统提示（段间空行分隔；运行时上下文段固定在最后）。
+        """拼成完整系统提示（段间空行分隔）。
 
+        顺序：身份段 → 固定段 → 运行时上下文段（最后）。
         运行时上下文段（记忆召回、守卫注入等动态内容）用 ``<system-reminder>``
         包裹，并附"非高度相关则忽略"的说明——防止模型把注入内容当成指令
         （对齐 Claude Code 的防 prompt 注入做法）。
         """
-        parts = [s.strip() for s in self._sections if s and s.strip()]
+        parts: list[str] = []
+        if self._identity:
+            parts.append(self._identity.strip())
+        parts.extend(s.strip() for s in self._sections if s and s.strip())
         if self._context:
             parts.append(self._wrap_reminder(self._context.strip()))
         return "\n\n".join(parts)

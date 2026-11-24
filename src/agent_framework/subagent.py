@@ -24,9 +24,18 @@ from agent_framework.agent_loop import Agent
 from agent_framework.compaction import Compactor
 from agent_framework.log import logger
 from agent_framework.session_log import SessionLog
+from agent_framework.system_prompt import SystemPromptProvider
 from agent_framework.tools import ToolSpec, ToolRegistry
 
 _MAX_RESULT_CHARS = 8_000
+
+# A1 子代理独立身份（对齐 Claude Code 的身份变体设计）：
+# 子代理与主代理不是同一个"人"——它只拿到一段任务描述，
+# 用独立身份开场，避免继承主代理的人格/职责表述。
+SUBAGENT_IDENTITY = (
+    "你是子代理：你只拿到一段任务描述，看不到母会话的任何上下文。"
+    "完成后用一段紧凑的汇报作答——事实优先，若失败请在第一句话说明。"
+)
 
 
 class _StandaloneCtx:
@@ -86,16 +95,17 @@ class SubagentTools:
 
             # 惰性取主装配能力：llm / system_prompt / tools
             llm = parent_ctx.get_service("llm")
-            system_prompt = parent_ctx.get_service("system_prompt")
+            sub_prompt = self._derive_prompt(parent_ctx)
 
             sub_no = next(self._counter)
             sub_session_id = f"{self._parent_session_id}-sub{sub_no}"
             log = SessionLog(session_id=sub_session_id, logdir_path=str(self._sessions_dir))
 
-            # 能力共享：llm / system_prompt 复用主装配；工具复制主表（去 subagent）
+            # 能力共享：llm 复用主装配；system_prompt 用子专属身份派生；
+            # 工具复制主表（去 subagent）
             sub_ctx = Context()
             sub_ctx.set_service("llm", llm)
-            sub_ctx.set_service("system_prompt", system_prompt)
+            sub_ctx.set_service("system_prompt", sub_prompt)
             child_registry = self._child_registry(parent_ctx)
             if child_registry is not None:
                 sub_ctx.set_service("tools", child_registry)
@@ -126,6 +136,24 @@ class SubagentTools:
             }
 
         return run_subagent
+
+    @staticmethod
+    def _derive_prompt(parent_ctx) -> SystemPromptProvider:
+        """A1：子代理独立身份派生 system_prompt。
+
+        - 继承母 provider 的**固定段**（结果汇报准则等"适用于全体 agent"的内容）；
+        - 不继承身份段（那是主代理的人格）；
+        - 不继承运行时上下文段（母会话的记忆召回不应泄漏给子代理）；
+        - 母 provider 不是 SystemPromptProvider（自定义实现）时，
+          退化为纯身份 provider（不 crash，行为确定）。
+        """
+        base = parent_ctx.get_optional_service("system_prompt")
+        if isinstance(base, SystemPromptProvider):
+            prompt = SystemPromptProvider(*base.fixed_sections())
+        else:
+            prompt = SystemPromptProvider()
+        prompt.set_identity(SUBAGENT_IDENTITY)
+        return prompt
 
     @staticmethod
     def _child_registry(parent_ctx) -> ToolRegistry | None:

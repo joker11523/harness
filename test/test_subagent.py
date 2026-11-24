@@ -139,7 +139,7 @@ def test_child_registry_is_copy_not_reference(env):
 
 
 def test_shared_llm_and_prompt(env):
-    """子 agent 与主 agent 共用同一个 llm 实例与 system_prompt 服务。"""
+    """子 agent 共用主 llm 实例；system_prompt 按 A1 独立派生（身份段+继承固定段）。"""
     pages = [
         [ToolCallChunk(id="c0", name="subagent", arguments='{"task": "hi"}'), Finish(reason="tool_calls")],
         make_pages("子的回复")[0],
@@ -153,8 +153,9 @@ def test_shared_llm_and_prompt(env):
 
     # 3 次请求：主发起、子干活、主收尾——都打在同个 FakeLLM 上
     assert len(llm.requests) == 3
-    # 子请求的 system prompt 就是主装配的
-    assert llm.requests[1].messages[0]["content"] == "主提示"
+    # A1：子用独立身份段开场，不复用母提示词；母固定段（"主提示"）被继承
+    from agent_framework.subagent import SUBAGENT_IDENTITY
+    assert llm.requests[1].messages[0]["content"] == SUBAGENT_IDENTITY + "\n\n主提示"
 
 
 def test_subagent_failure_returns_error_result(env):
