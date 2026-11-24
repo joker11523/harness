@@ -39,6 +39,10 @@ class Agent:
         self._ctx = ctx
         self._session_log = session_log
         self._max_steps = max_steps
+        # E1：session_log 注册为服务——子代理插件可惰性取母日志回写完成通知。
+        # 注册幂等：外部（如 CLI）已注册同名服务时不覆盖。
+        if ctx.get_optional_service("session_log") is None:
+            ctx.set_service("session_log", session_log)
 
     # ------------------------------------------------------------------
     # 公开入口

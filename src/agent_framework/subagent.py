@@ -1,20 +1,25 @@
 """Subagent 插件：委托式子代理（'spawn' 工具形态）。
 
 语义（对齐 dsh subagent 的最小对应）：
-- 主 agent 调用 ``subagent(task="...")`` 工具；
+- 主 agent 调用 ``subagent(task="...", mode="sync"|"async")`` 工具；
 - 框架为子任务构造独立的 SessionLog（干净上下文）与独立 Context，
-  复用主装配的 llm / system_prompt，并复制一份工具注册表
-  （能力共享，状态隔离）；
-- 子跑完 run_turn 后，最终回复作为工具结果返回给主 agent；
+  复用主装配的 llm，system_prompt 按 A1 派生子专属身份，并复制一份
+  工具注册表（能力共享，状态隔离）；
+- **sync**（默认）：子跑完 run_turn 后，最终回复作为工具结果返回；
+- **async**（E1）：``asyncio.create_task`` 后台派发，工具立即返回
+  ``{agent_id, status: running}``；完成后向母会话日志回写一条
+  ``UserMessage(source="subagent-notice")`` 作为完成通知，
+  下一个 step 模型自然看到；
+- ``subagent_send(to, message)``：向已完成的子代理追加一轮对话
+  （对齐 Claude Code 的 SendMessage）；运行中的子代理拒绝接收；
 - 子的注册表里没有 subagent 工具（防无限递归）；
-- 主 Context 上的守卫（guards）挂在主 ctx 的事件总线上，不影响子会话
-  （隔离档 A：完全隔离）。
 
-会话审计：子会话文件名由母会话 id 派生（``{parent}-sub{n}``），
-与母会话放同一 sessions 目录，事件可独立 replay。
+会话审计：子会话 id 由母会话 id 派生（``{parent}-sub{n}``），
+事件可独立 replay；async 完成通知也会以 source 标记进母日志。
 """
 from __future__ import annotations
 
+import asyncio
 import itertools
 from pathlib import Path
 from typing import Callable
@@ -22,6 +27,7 @@ from typing import Callable
 from agent_framework import Context
 from agent_framework.agent_loop import Agent
 from agent_framework.compaction import Compactor
+from agent_framework.events import UserMessage
 from agent_framework.log import logger
 from agent_framework.session_log import SessionLog
 from agent_framework.system_prompt import SystemPromptProvider
@@ -35,6 +41,14 @@ _MAX_RESULT_CHARS = 8_000
 SUBAGENT_IDENTITY = (
     "你是子代理：你只拿到一段任务描述，看不到母会话的任何上下文。"
     "完成后用一段紧凑的汇报作答——事实优先，若失败请在第一句话说明。"
+)
+
+# E1 异步派发的返回文案（对齐 Claude Code Task 工具的纪律要求）
+_ASYNC_NOTICE = (
+    "子代理已在后台启动。在完成通知到来之前：不要预测或汇报它的结果，"
+    "不要读取它的会话日志文件（会撑爆上下文），不要重复它的工作"
+    "（避免操作同样的文件/主题）。完成后系统会自动回写通知。"
+    "需要追加指示时用 subagent_send。"
 )
 
 
@@ -69,6 +83,9 @@ class SubagentTools:
         self._max_steps = max_steps
         self._max_result_chars = max_result_chars
         self._counter = itertools.count(1)
+        # E1：后台子代理登记（async 派发 / send 追加对话 / dispose 取消）
+        self._agents: dict[str, dict] = {}
+        self._tasks: dict[str, asyncio.Task] = {}
 
     # ------------------------------------------------------------------
     # 插件入口
@@ -76,12 +93,24 @@ class SubagentTools:
 
     def setup(self, ctx) -> Callable[[], None]:
         registry = ctx.get_service("tools")
-        # llm / system_prompt 在运行时从母 ctx 现取（惰性）：
+        # llm / system_prompt / session_log 在运行时从母 ctx 现取（惰性）：
         # 它们可能晚于本插件装载，装载顺序不应成为约束
-        return registry.register(
-            self._spec(),
-            self._make_runner(parent_ctx=ctx),
-        )
+        disposers = [
+            registry.register(self._spec(), self._make_runner(parent_ctx=ctx)),
+            registry.register(self._send_spec(), self._make_sender(parent_ctx=ctx)),
+        ]
+
+        def dispose() -> None:
+            # E1：卸载时取消仍在运行的后台子代理，避免孤儿任务
+            for task in list(self._tasks.values()):
+                if not task.done():
+                    task.cancel()
+            self._tasks.clear()
+            self._agents.clear()
+            for d in reversed(disposers):
+                d()
+
+        return dispose
 
     # ------------------------------------------------------------------
     # 工具实现
@@ -92,33 +121,35 @@ class SubagentTools:
             task = args.get("task")
             if not isinstance(task, str) or not task.strip():
                 raise ValueError("缺少参数 task")
+            mode = args.get("mode") or "sync"
+            if mode not in ("sync", "async"):
+                raise ValueError(f"mode 只支持 sync/async，收到 {mode!r}")
 
-            # 惰性取主装配能力：llm / system_prompt / tools
-            llm = parent_ctx.get_service("llm")
-            sub_prompt = self._derive_prompt(parent_ctx)
+            agent_id, sub_ctx, log, agent = self._spawn(parent_ctx)
 
-            sub_no = next(self._counter)
-            sub_session_id = f"{self._parent_session_id}-sub{sub_no}"
-            log = SessionLog(session_id=sub_session_id, logdir_path=str(self._sessions_dir))
+            if mode == "async":
+                # E1 异步：后台派发，工具立即返回
+                self._agents[agent_id] = {
+                    "agent": agent, "log": log, "done": False, "answer": None,
+                }
+                self._tasks[agent_id] = asyncio.create_task(
+                    self._run_async(parent_ctx, agent_id, agent, task, sub_ctx)
+                )
+                return {
+                    "agent_id": agent_id,
+                    "status": "running",
+                    "session_id": agent_id,
+                    "notice": _ASYNC_NOTICE,
+                }
 
-            # 能力共享：llm 复用主装配；system_prompt 用子专属身份派生；
-            # 工具复制主表（去 subagent）
-            sub_ctx = Context()
-            sub_ctx.set_service("llm", llm)
-            sub_ctx.set_service("system_prompt", sub_prompt)
-            child_registry = self._child_registry(parent_ctx)
-            if child_registry is not None:
-                sub_ctx.set_service("tools", child_registry)
-            sub_ctx.set_service("compaction", Compactor(sub_ctx, log))
-
-            agent = Agent(sub_ctx, log, max_steps=self._max_steps)
-            logger.info("[subagent] 派生 {}：{}", sub_session_id, task[:80])
+            # sync（现状语义）：跑完再返回
+            logger.info("[subagent] 派生 {}：{}", agent_id, task[:80])
             try:
                 answer = await agent.run_turn(task)
             except Exception as exc:
-                logger.exception("[subagent] 子任务 {} 失败", sub_session_id)
+                logger.exception("[subagent] 子任务 {} 失败", agent_id)
                 return {
-                    "subagent": sub_session_id,
+                    "subagent": agent_id,
                     "ok": False,
                     "error": f"{type(exc).__name__}: {exc}",
                 }
@@ -129,13 +160,105 @@ class SubagentTools:
             if truncated:
                 answer = answer[: self._max_result_chars] + "\n…[子代理回复已截断]"
             return {
-                "subagent": sub_session_id,
+                "subagent": agent_id,
                 "ok": True,
                 "answer": answer,
                 "truncated": truncated,
             }
 
         return run_subagent
+
+    def _make_sender(self, parent_ctx) -> Callable[[dict], object]:
+        """E1 subagent_send：向已完成的子代理追加一轮对话（SendMessage 对应物）。"""
+
+        async def send_message(args: dict) -> dict:
+            target = args.get("to")
+            message = args.get("message")
+            if not isinstance(target, str) or not target.strip():
+                raise ValueError("缺少参数 to（agent_id）")
+            if not isinstance(message, str) or not message.strip():
+                raise ValueError("缺少参数 message")
+
+            entry = self._agents.get(target)
+            if entry is None:
+                raise ValueError(f"未知子代理 {target}（可用的：{sorted(self._agents) or '无'}）")
+            if not entry["done"]:
+                raise ValueError(
+                    f"子代理 {target} 仍在运行，请等待完成通知后再发消息"
+                )
+
+            answer = await entry["agent"].run_turn(message)
+            truncated = len(answer) > self._max_result_chars
+            if truncated:
+                answer = answer[: self._max_result_chars] + "\n…[子代理回复已截断]"
+            return {
+                "agent_id": target,
+                "ok": True,
+                "answer": answer,
+                "truncated": truncated,
+            }
+
+        return send_message
+
+    async def _run_async(self, parent_ctx, agent_id, agent, task, sub_ctx) -> None:
+        """E1 后台执行体：跑完回写完成通知到母日志。"""
+        logger.info("[subagent] 后台派生 {}：{}", agent_id, task[:80])
+        answer: str | None = None
+        try:
+            answer = await agent.run_turn(task)
+        except asyncio.CancelledError:
+            logger.warning("[subagent] 后台任务 {} 被取消", agent_id)
+            raise
+        except Exception as exc:
+            logger.exception("[subagent] 后台子任务 {} 失败", agent_id)
+            notice = f"[子代理 {agent_id} 失败]\n{type(exc).__name__}: {exc}"
+        else:
+            notice = f"[子代理 {agent_id} 已完成]\n{(answer or '')[:800]}"
+        finally:
+            entry = self._agents.get(agent_id)
+            if entry is not None:
+                entry["done"] = True
+                entry["answer"] = answer
+            sub_ctx.unload_all()
+
+        parent_log = parent_ctx.get_optional_service("session_log")
+        if parent_log is None:
+            logger.warning(
+                "[subagent] {} 的完成通知无处回写（母 ctx 无 session_log 服务），仅广播事件", agent_id,
+            )
+        else:
+            parent_log.append(UserMessage(
+                session_id=parent_log.session_id,
+                content=notice,
+                source="subagent-notice",
+            ))
+        await parent_ctx.emit("subagent/completed", {
+            "agent_id": agent_id,
+            "ok": answer is not None,
+            "answer": answer,
+        })
+
+    def _spawn(self, parent_ctx) -> tuple[str, Context, SessionLog, Agent]:
+        """构造一个子代理（干净上下文）；sync/async 共用。"""
+        llm = parent_ctx.get_service("llm")
+        sub_prompt = self._derive_prompt(parent_ctx)
+
+        sub_no = next(self._counter)
+        agent_id = f"{self._parent_session_id}-sub{sub_no}"
+        log = SessionLog(session_id=agent_id, logdir_path=str(self._sessions_dir))
+
+        # 能力共享：llm 复用主装配；system_prompt 用子专属身份派生；
+        # 工具复制主表（去 subagent / subagent_send，防递归）
+        sub_ctx = Context()
+        sub_ctx.set_service("llm", llm)
+        sub_ctx.set_service("system_prompt", sub_prompt)
+        child_registry = self._child_registry(parent_ctx)
+        if child_registry is not None:
+            sub_ctx.set_service("tools", child_registry)
+        sub_ctx.set_service("compaction", Compactor(sub_ctx, log))
+
+        agent = Agent(sub_ctx, log, max_steps=self._max_steps)
+        return agent_id, sub_ctx, log, agent
 
     @staticmethod
     def _derive_prompt(parent_ctx) -> SystemPromptProvider:
@@ -164,8 +287,9 @@ class SubagentTools:
         parent_registry = parent_ctx.get_optional_service("tools")
         if parent_registry is None:
             return None
-        # 作用域化派生：复制工具与超时，剔除 subagent 防递归，状态与主表隔离。
-        return parent_registry.scoped(_StandaloneCtx(), exclude=("subagent",))
+        # 作用域化派生：复制工具与超时，剔除 subagent/subagent_send 防递归与消息混乱，
+        # 状态与主表隔离。
+        return parent_registry.scoped(_StandaloneCtx(), exclude=("subagent", "subagent_send"))
 
     # ------------------------------------------------------------------
     # 工具声明
@@ -179,6 +303,9 @@ class SubagentTools:
                 "派生一个子代理完成独立任务（子代理拥有全套工具但不继承本对话上下文）。"
                 "适合：需要大量探索/独立搜索、希望结果压缩成一段汇报的场景。"
                 "task 里要写清楚目标、可用信息与期望产出格式。"
+                "mode=sync（默认）等待结果直接返回；mode=async 后台执行立即返回 agent_id，"
+                "完成后系统自动回写通知——通知到来前不要预测结果、不要读子会话日志、"
+                "不要重复它的工作。"
             ),
             parameters={
                 "type": "object",
@@ -187,7 +314,30 @@ class SubagentTools:
                         "type": "string",
                         "description": "给子代理的完整任务描述（它看不到本对话，信息要写全）",
                     },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["sync", "async"],
+                        "description": "sync=等待结果（默认）；async=后台执行，立即返回 agent_id",
+                    },
                 },
                 "required": ["task"],
+            },
+        )
+
+    @staticmethod
+    def _send_spec() -> ToolSpec:
+        return ToolSpec(
+            name="subagent_send",
+            description=(
+                "向一个已完成的异步子代理追加一轮对话（to 为 subagent 工具返回的 agent_id）。"
+                "运行中的子代理不能接收消息——请等待完成通知。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "to": {"type": "string", "description": "目标子代理的 agent_id"},
+                    "message": {"type": "string", "description": "追加给它的消息/新指示"},
+                },
+                "required": ["to", "message"],
             },
         )

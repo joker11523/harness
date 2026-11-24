@@ -135,7 +135,7 @@ def test_child_registry_is_copy_not_reference(env):
 
     child.register(ToolSpec(name="child_only", description="只在子表"), extra)
 
-    assert {s.name for s, _ in env.registry.entries()} == {"echo", "subagent"}
+    assert {s.name for s, _ in env.registry.entries()} == {"echo", "subagent", "subagent_send"}
 
 
 def test_shared_llm_and_prompt(env):
@@ -219,8 +219,8 @@ def test_long_answer_truncated(env):
 
 
 def test_dispose_removes_subagent_tool(env):
-    """卸载插件：subagent 工具从主表消失。"""
+    """卸载插件：subagent / subagent_send 工具从主表消失。"""
     plugin, dispose = mount_subagent(env)
-    assert {s.name for s, _ in env.registry.entries()} == {"echo", "subagent"}
+    assert {s.name for s, _ in env.registry.entries()} == {"echo", "subagent", "subagent_send"}
     dispose()
     assert {s.name for s, _ in env.registry.entries()} == {"echo"}
