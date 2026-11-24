@@ -1,7 +1,7 @@
 {
   "name": "skill_tools",
-  "version": "0.1.0",
-  "description": "技能装载插件：扫描 SKILL.md 技能包，渐进式披露——清单进 system prompt，正文按需 read_skill 读取",
+  "version": "0.2.0",
+  "description": "技能装载插件（可管理）：多目录扫描 + 失败隔离 + frontmatter enabled 开关 + 运行时热刷新（/skills refresh），渐进式披露进 system prompt",
   "entry": "plugin.py",
   "enabled": true,
   "author": "harness",

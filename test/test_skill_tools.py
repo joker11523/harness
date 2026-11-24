@@ -1,7 +1,8 @@
-"""plugins/skill_tools.py 的行为测试。
+"""plugins/skill_tools.py 的行为测试（可管理版）。
 
 覆盖：扫描/解析 frontmatter、清单、按需加载、references 读取与越界防护、
-system prompt 注入与撤销、真实技能包（cctv-news-digest）可加载。
+system prompt 注入与撤销、多目录合并、失败隔离（坏技能/重名/坏目录）、
+单技能 enabled 开关、运行时热刷新（refresh）、真实技能包可加载。
 """
 import asyncio
 from pathlib import Path
@@ -85,15 +86,124 @@ def test_accepts_single_skill_dir(skills_root):
     assert set(plugin._skills) == {"alpha-skill"}
 
 
-def test_duplicate_skill_name_fails_loud(tmp_path):
+def test_duplicate_skill_name_first_wins_with_warning(tmp_path):
+    """重名：先到先得 + 警告（不炸构造，与失败隔离策略一致）。"""
     root = tmp_path / "dup"
     for sub in ("x", "y"):
         d = root / sub
         d.mkdir(parents=True)
         (d / "SKILL.md").write_text("---\nname: same\n---\n\nbody\n", encoding="utf-8")
 
-    with pytest.raises(ValueError, match="重名"):
-        SkillTools(root)
+    plugin = SkillTools(root)
+    assert set(plugin._skills) == {"same"}
+    assert plugin._skills["same"].path == (root / "x")
+    assert any("重名" in w for w in plugin.warnings)
+
+
+# ---------------------------------------------------------------------------
+# 可管理：多目录 / 失败隔离 / 开关 / 热刷新
+# ---------------------------------------------------------------------------
+
+def test_multiple_sources_merge(tmp_path):
+    """多目录合并扫描，跨目录技能共居一个清单。"""
+    a = tmp_path / "a"
+    b = tmp_path / "b"
+    for root, name in ((a, "skill-a"), (b, "skill-b")):
+        root.mkdir(parents=True)
+        (root / "s").mkdir()
+        (root / "s" / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: {name} 说明\n---\n\n# {name}\n",
+            encoding="utf-8",
+        )
+
+    plugin = SkillTools([a, b])
+    assert set(plugin._skills) == {"skill-a", "skill-b"}
+    assert plugin.warnings == []
+
+
+def test_bad_skill_isolated_with_warning(tmp_path):
+    """坏技能（SKILL.md 非合法 utf-8 文本）跳过并记警告，其余技能照常。"""
+    root = tmp_path / "skills"
+    (root / "good").mkdir(parents=True)
+    (root / "good" / "SKILL.md").write_text("---\nname: good\n---\n\n# 好\n", encoding="utf-8")
+    (root / "bad").mkdir()
+    # SKILL.md 是二进制内容 → read_text 抛 UnicodeDecodeError → 警告隔离
+    (root / "bad" / "SKILL.md").write_bytes(b"\xff\xfe\x00\x01 not utf-8")
+
+    plugin = SkillTools(root)
+    assert set(plugin._skills) == {"good"}
+    assert any("无法读取" in w for w in plugin.warnings)
+
+
+def test_missing_source_dir_warns_not_raises(tmp_path):
+    """来源目录不存在 → 警告跳过（不炸构造）。"""
+    plugin = SkillTools(tmp_path / "nope")
+    assert plugin._skills == {}
+    assert any("不存在" in w for w in plugin.warnings)
+
+
+def test_disabled_skill_skipped_and_tracked(tmp_path):
+    """frontmatter enabled: false → 跳过并进 disabled 清单。"""
+    root = tmp_path / "skills"
+    (root / "off").mkdir(parents=True)
+    (root / "off" / "SKILL.md").write_text(
+        "---\nname: off-skill\nenabled: false\n---\n\n# 关\n", encoding="utf-8"
+    )
+    (root / "on").mkdir()
+    (root / "on" / "SKILL.md").write_text(
+        "---\nname: on-skill\n---\n\n# 开\n", encoding="utf-8"
+    )
+
+    plugin = SkillTools(root)
+    assert set(plugin._skills) == {"on-skill"}
+    assert set(plugin.disabled) == {"off-skill"}
+
+
+def test_refresh_hot_reloads_skills_and_prompt(tmp_path):
+    """refresh：新增/移除技能无需重启，system prompt 清单段同步更新。"""
+    root = tmp_path / "skills"
+    (root / "one").mkdir(parents=True)
+    (root / "one" / "SKILL.md").write_text(
+        "---\nname: one-skill\ndescription: 技能一\n---\n\n# One\n", encoding="utf-8"
+    )
+
+    ctx = Context()
+    registry = ToolRegistry(ctx)
+    ctx.set_service("tools", registry)
+    provider = SystemPromptProvider("基础提示")
+    ctx.set_service("system_prompt", provider)
+    plugin = SkillTools(root)
+    plugin.setup(ctx)
+
+    assert "one-skill" in provider.build()
+
+    # 运行时新增技能 two-skill
+    (root / "two").mkdir()
+    (root / "two" / "SKILL.md").write_text(
+        "---\nname: two-skill\ndescription: 技能二\n---\n\n# Two\n", encoding="utf-8"
+    )
+    warnings = plugin.refresh()
+    assert warnings == []
+    assert set(plugin.skills) == {"one-skill", "two-skill"}
+    assert "two-skill" in provider.build()
+
+    # 移除技能 one
+    import shutil as _shutil
+    _shutil.rmtree(root / "one")
+    plugin.refresh()
+    assert set(plugin.skills) == {"two-skill"}
+    assert "one-skill" not in provider.build()
+    assert "two-skill" in provider.build()
+
+    # 清单段不重复注入
+    assert provider.build().count("可用技能") == 1
+
+
+def test_public_accessors(skills_root):
+    plugin = SkillTools(skills_root)
+    assert set(plugin.skills) == {"alpha-skill", "beta-skill"}
+    assert plugin.sources == [skills_root]
+    assert plugin.disabled == {}
 
 
 # ---------------------------------------------------------------------------

@@ -23,6 +23,8 @@ from agent_framework.system_prompt import SystemPromptProvider
 from agent_framework.tools import ToolRegistry
 
 SKILLS_DIR = Path(r"C:\Users\dell\.config\TeleAgent\skills")
+# 多目录合并：SkillTools([dir_a, dir_b])；CLI：--skills "a;b"（分号分隔）
+# 运行时热刷新：plugin.refresh()（REPL 里对应 /skills refresh）
 
 
 async def main() -> None:
@@ -44,8 +46,9 @@ async def main() -> None:
     ctx.set_service("tools", registry)
 
     host = PluginHost(ctx)
-    host.mount(SkillTools(SKILLS_DIR))
-    print(f"装载插件: {host.mounted}")
+    skill_plugin = SkillTools(SKILLS_DIR)
+    host.mount(skill_plugin)
+    print(f"装载插件: {host.mounted}（技能 {len(skill_plugin.skills)} 个）")
     print(f"系统提示中的技能段:\n{provider.build()}\n")
 
     log = SessionLog(session_id=f"S{int(time.time())}", logdir_path=str(ROOT / "sessions"))
