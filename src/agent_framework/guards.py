@@ -81,6 +81,13 @@ class ToolGuards:
             logger.warning("[guard] 拒绝工具 {!r}（策略 deny）", tool_name)
             return f"tool '{tool_name}' 被策略禁止"
 
+        # readonly 标记消费（ReadOnlyGuards 等上游插件设置）：
+        # 已判定为只读的命令免审批直接放行；显式 deny 在上面已优先拦截，
+        # 因此这里不会绕过 deny。
+        if payload.get("readonly"):
+            logger.debug("[guard] 工具 {!r} 命中只读标记，免审批放行", tool_name)
+            return await next_fn(payload)
+
         # 审批 seam：一次一问；没有审批通道时 fail-closed（默认拒绝）。
         if rule == "ask":
             approver = None
