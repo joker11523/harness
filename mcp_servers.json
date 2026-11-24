@@ -1,0 +1,21 @@
+{
+  "servers": {
+    "everything": {
+      "enabled": false,
+      "command": "bunx",
+      "args": ["@danielsimonjr/everything-mcp"],
+      "env": { "ES_PATH": "F:\\Everything\\es.exe" }
+    },
+    "memory": {
+      "enabled": false,
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-memory"]
+    },
+    "rea": {
+      "enabled": true,
+      "command": "cmd.exe",
+      "args": ["/d", "/c", "npx", "-y", "rea-agents@6.5.0", "mcp"]
+    }
+  }
+}
+

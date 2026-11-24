@@ -1,9 +1,11 @@
-"""plugins/mcp.py 的行为测试。
+"""plugins/mcp.py 的行为测试（多 server 可管理版）。
 
 用测试自带的 fake MCP server（真 stdio JSON-RPC，零网络）验证：
-握手、工具映射、调用成功/业务失败、卸载关闭进程。
+握手、工具映射、调用成功/业务失败、卸载关闭进程、配置文件契约、
+失败隔离、enabled 开关、运行时启停（/mcp on|off 的插件面）。
 """
 import asyncio
+import json
 import sys
 from pathlib import Path
 
@@ -11,21 +13,36 @@ import pytest
 
 from agent_framework import Context
 from agent_framework.plugins.host import PluginHost
-from agent_framework.plugins.mcp import McpTools
+from agent_framework.plugins.mcp import (
+    McpConfigError,
+    McpServerConfig,
+    McpTools,
+    load_mcp_config,
+)
 from agent_framework.tools import ToolRegistry
 
 FAKE_SERVER = Path(__file__).with_name("fake_mcp_server.py")
+FAKE_BIG_SERVER = Path(__file__).with_name("fake_mcp_big_tools.py")
 
 
-def _config():
-    return {
-        "mcpServers": {
-            "fake": {
-                "command": sys.executable,
-                "args": [str(FAKE_SERVER)],
-            }
-        }
-    }
+def _config(enabled: bool | None = None):
+    entry = {"command": sys.executable, "args": [str(FAKE_SERVER)]}
+    if enabled is not None:
+        entry["enabled"] = enabled
+    return {"mcpServers": {"fake": entry}}
+
+
+def _config_file(tmp_path: Path, servers: dict, name: str = "mcp_servers.json") -> Path:
+    path = tmp_path / name
+    path.write_text(json.dumps({"servers": servers}, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def _fake_entry(enabled: bool | None = None) -> dict:
+    entry = {"command": sys.executable, "args": [str(FAKE_SERVER)]}
+    if enabled is not None:
+        entry["enabled"] = enabled
+    return entry
 
 
 def test_mcp_end_to_end():
@@ -75,8 +92,8 @@ def test_mcp_tool_starts_in_clean_state():
     asyncio.run(scenario())
 
 
-def test_mcp_missing_server_fails_loud():
-    """命令不存在 → 装载失败并清场（不留半启动进程）。"""
+def test_mcp_broken_server_isolated():
+    """坏 server 失败隔离：插件照常装载，好 server 工具可用，坏 server 记入 status。"""
 
     async def scenario():
         ctx = Context()
@@ -85,12 +102,34 @@ def test_mcp_missing_server_fails_loud():
         host = PluginHost(ctx)
 
         plugin = McpTools(
-            {"mcpServers": {"broken": {"command": "definitely-not-exists-xyz", "args": []}}}
+            {
+                "mcpServers": {
+                    "good": _fake_entry(),
+                    "broken": {"command": "definitely-not-exists-xyz", "args": []},
+                }
+            }
         )
-        with pytest.raises(Exception):
-            await host.amount(plugin)
+        await host.amount(plugin)  # 不再抛错（旧版是全有或全无）
 
-        assert host.mounted == []
+        assert host.mounted == ["mcp"]
+        assert {t["function"]["name"] for t in registry.schema()} == {
+            "good__echo",
+            "good__fail",
+        }
+        assert "broken" in plugin.failures
+        assert "good" not in plugin.failures
+
+        rows = {row["name"]: row for row in plugin.status()}
+        assert rows["good"]["running"] is True
+        assert rows["good"]["tools"] == 2
+        assert rows["broken"]["running"] is False
+        assert rows["broken"]["error"]
+
+        # 好 server 的工具真的能调
+        ok = await registry.execute_tool("good__echo", "c1", {"text": "yo"})
+        assert ok.is_error is False and ok.result == "ECHO:yo"
+
+        await host.aunmount_all()
         assert registry.schema() == []
 
     asyncio.run(scenario())
@@ -105,3 +144,199 @@ def test_mcp_on_sync_host_raises_helpful_error():
 
     with pytest.raises(TypeError, match="amount"):
         host.mount(McpTools(_config()))
+
+
+# ---------------------------------------------------------------------------
+# 配置文件（mcp_servers.json）
+# ---------------------------------------------------------------------------
+
+def test_mcp_config_file_loads(tmp_path):
+    file = _config_file(
+        tmp_path,
+        {"fake": _fake_entry(), "off": _fake_entry(enabled=False)},
+    )
+    configs = {c.name: c for c in load_mcp_config(file)}
+    assert set(configs) == {"fake", "off"}
+    assert configs["fake"].enabled is True
+    assert configs["off"].enabled is False
+    assert configs["fake"].command == sys.executable
+
+
+def test_mcp_config_file_fail_loud(tmp_path):
+    """缺文件/坏 JSON/空 servers/缺 command/坏 timeout → McpConfigError（fail closed）。"""
+    with pytest.raises(McpConfigError, match="不存在"):
+        load_mcp_config(tmp_path / "nope.json")
+
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not json", encoding="utf-8")
+    with pytest.raises(McpConfigError, match="无法解析"):
+        load_mcp_config(bad_json)
+
+    empty = _config_file(tmp_path, {}, name="empty.json")
+    with pytest.raises(McpConfigError, match="非空 servers"):
+        load_mcp_config(empty)
+
+    missing_cmd = _config_file(tmp_path, {"x": {"args": ["a"]}}, name="missing_cmd.json")
+    with pytest.raises(McpConfigError, match="command"):
+        load_mcp_config(missing_cmd)
+
+    bad_timeout = _config_file(
+        tmp_path, {"x": {**_fake_entry(), "timeout": "abc"}}, name="bad_timeout.json"
+    )
+    with pytest.raises(McpConfigError, match="timeout"):
+        load_mcp_config(bad_timeout)
+
+    zero_timeout = _config_file(
+        tmp_path, {"x": {**_fake_entry(), "timeout": 0}}, name="zero_timeout.json"
+    )
+    with pytest.raises(McpConfigError, match="timeout"):
+        load_mcp_config(zero_timeout)
+
+
+def test_mcp_config_timeout_field(tmp_path):
+    """per-server timeout 字段：解析 + 传递（冷启动慢的 server 可单独放宽）。"""
+    file = _config_file(
+        tmp_path, {"slow": {**_fake_entry(), "timeout": 180}}, name="slow.json"
+    )
+    configs = {c.name: c for c in load_mcp_config(file)}
+    assert configs["slow"].timeout == 180.0
+
+
+def test_mcp_large_tools_list_single_line():
+    """回归（rea 实证）：tools/list 单行应答超 asyncio 默认 64KB 上限，
+    需 _STREAM_LIMIT 放宽才能装载，否则读循环崩溃/请求挂死。"""
+
+    async def scenario():
+        ctx = Context()
+        registry = ToolRegistry(ctx)
+        ctx.set_service("tools", registry)
+        host = PluginHost(ctx)
+
+        plugin = McpTools(
+            {"mcpServers": {"big": {"command": sys.executable, "args": [str(FAKE_BIG_SERVER)]}}}
+        )
+        await host.amount(plugin)
+
+        names = {t["function"]["name"] for t in registry.schema()}
+        assert names == {"big__big", "big__small"}
+        assert len(host.mounted) == 1  # 装载未因超限而失败
+
+        ok = await registry.execute_tool("big__small", "c1", {})
+        assert ok.is_error is False and ok.result == "ok"
+
+        await host.aunmount_all()
+
+    asyncio.run(scenario())
+
+
+def test_mcp_config_file_plugin_roundtrip(tmp_path):
+    """McpTools(配置文件路径)：disabled 不启动，enabled 正常工作。"""
+
+    async def scenario():
+        file = _config_file(
+            tmp_path,
+            {"on": _fake_entry(), "off": _fake_entry(enabled=False)},
+        )
+        ctx = Context()
+        registry = ToolRegistry(ctx)
+        ctx.set_service("tools", registry)
+        host = PluginHost(ctx)
+
+        plugin = McpTools(file)
+        assert plugin.config_path == file
+        await host.amount(plugin)
+
+        assert {t["function"]["name"] for t in registry.schema()} == {
+            "on__echo",
+            "on__fail",
+        }
+        rows = {row["name"]: row for row in plugin.status()}
+        assert rows["on"]["running"] is True
+        assert rows["off"]["running"] is False and rows["off"]["enabled"] is False
+
+        await host.aunmount_all()
+
+    asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# 运行时启停（/mcp on|off）
+# ---------------------------------------------------------------------------
+
+def test_mcp_runtime_start_stop():
+    """运行时启停单个 server：启动注册工具、停止撤销、可重启；disabled 的也能手动开。"""
+
+    async def scenario():
+        ctx = Context()
+        registry = ToolRegistry(ctx)
+        ctx.set_service("tools", registry)
+        host = PluginHost(ctx)
+
+        plugin = McpTools([
+            McpServerConfig(
+                name="s1",
+                command=sys.executable,
+                args=[str(FAKE_SERVER)],
+                enabled=False,
+            )
+        ])
+        await host.amount(plugin)
+
+        assert registry.schema() == []
+
+        message = await plugin.start("s1")  # disabled 的也能运行时开
+        assert "已启动" in message
+        assert len(registry.schema()) == 2
+
+        message = await plugin.start("s1")  # 幂等：已在运行
+        assert "已在运行" in message
+
+        message = await plugin.stop("s1")
+        assert "已停止" in message
+        assert registry.schema() == []
+
+        message = await plugin.start("s1")  # 可重启
+        assert "已启动" in message
+        assert len(registry.schema()) == 2
+
+        message = await plugin.stop("nope")  # 未知 server
+        assert "未在运行" in message
+
+        message = await plugin.start("nope")
+        assert "未知 MCP server" in message
+
+        await host.aunmount_all()
+        assert registry.schema() == []
+
+    asyncio.run(scenario())
+
+
+def test_mcp_two_servers_tool_prefix():
+    """两个同配置 server：工具名带各自前缀，互不冲突。"""
+
+    async def scenario():
+        ctx = Context()
+        registry = ToolRegistry(ctx)
+        ctx.set_service("tools", registry)
+        host = PluginHost(ctx)
+
+        plugin = McpTools(
+            {
+                "mcpServers": {
+                    "a": _fake_entry(),
+                    "b": _fake_entry(),
+                }
+            }
+        )
+        await host.amount(plugin)
+
+        assert {t["function"]["name"] for t in registry.schema()} == {
+            "a__echo",
+            "a__fail",
+            "b__echo",
+            "b__fail",
+        }
+
+        await host.aunmount_all()
+
+    asyncio.run(scenario())

@@ -4,17 +4,21 @@
 实现与清单见本目录 plugin.py / plugin.json。
 """
 from agent_framework.plugins.mcp.plugin import (
+    McpConfigError,
     McpError,
     McpServer,
     McpServerConfig,
     McpToolError,
     McpTools,
+    load_mcp_config,
 )
 
 __all__ = [
+    "McpConfigError",
     "McpError",
     "McpServer",
     "McpServerConfig",
     "McpToolError",
     "McpTools",
+    "load_mcp_config",
 ]

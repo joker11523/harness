@@ -16,7 +16,16 @@ from agent_framework.context import Context
 
 @runtime_checkable
 class Plugin(Protocol):
-    """插件协议：可被 PluginHost 装载的对象。"""
+    """插件协议：可被 PluginHost 装载的对象。
+
+    同步/异步与 disposer 幂等约定：
+    - setup 是同步的 → ``mount()``；setup 需要 await（如 MCP 起停子进程）
+      → ``async def setup`` + ``await host.amount(...)``；
+    - **异步 disposer 用"同步壳 + 首调返回协程"**（见 mcp 插件 setup）：
+      ``Context.unload_all()`` 会对已注册 effect **同步重放**调用，若
+      disposer 本身是协程函数，二次调用会产生 "never awaited" 孤儿协程。
+      壳函数首次调用返回清理协程（由宿主 await），重放调用直接返回 None。
+    """
 
     name: str
     version: str

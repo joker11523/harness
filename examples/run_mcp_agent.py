@@ -1,10 +1,15 @@
-"""MCP 插件演示：接入 Everything MCP server，让 agent 调用真实工具。
+"""MCP 插件演示（多 server 可管理版）：接入 Everything MCP server，让 agent 调用真实工具。
 
 用法（PowerShell，项目根目录）：
     $env:LLM_API_KEY = "your_api_key_here"
-    F:\\anaconda\\envs\\deepseek-harness-python\\python.exe examples\\run_mcp_agent.py
+    F:\anaconda\envs\deepseek-harness-python\python.exe examples\run_mcp_agent.py
 
-注意：MCP 插件是异步插件，必须用 await host.amount(...) / await host.aunmount_all()。
+要点：
+- 推荐用配置文件声明多 server（见 examples/mcp_servers.json），
+  CLI 里 --mcp-config 指定即可；
+- 运行时可启停单个 server：plugin.start(name) / plugin.stop(name)，
+  REPL 里对应 /mcp on|off <server>；
+- 单个 server 启动失败只记入 status（失败隔离），不炸整个插件。
 """
 import asyncio
 import os
@@ -24,15 +29,18 @@ from agent_framework.session_log import SessionLog
 from agent_framework.system_prompt import SystemPromptProvider
 from agent_framework.tools import ToolRegistry
 
+# 内联形态（兼容旧写法）；多 server 推荐改用配置文件：McpTools("examples/mcp_servers.json")
 MCP_CONFIG = {
-    "mcpServers": {
+    "servers": {
         "everything": {
+            "enabled": True,
             "command": "bunx",
             "args": ["@danielsimonjr/everything-mcp"],
             "env": {"ES_PATH": r"F:\Everything\es.exe"},
         }
     }
 }
+
 
 
 async def main() -> None:
@@ -58,9 +66,15 @@ async def main() -> None:
     ctx.set_service("tools", registry)
 
     host = PluginHost(ctx)
-    await host.amount(McpTools(MCP_CONFIG))
+    plugin = McpTools(MCP_CONFIG)
+    await host.amount(plugin)
     print(f"装载插件: {host.mounted}")
     print(f"远端工具映射: {[t['function']['name'] for t in registry.schema()]}")
+    print(f"server 状态: {plugin.status()}")
+
+    # 运行时启停演示（REPL 里对应 /mcp off|on <server>）：
+    #   print(await plugin.stop("everything"))   # 停止并撤销其工具
+    #   print(await plugin.start("everything"))   # 重新启动并注册
 
     log = SessionLog(session_id=f"S{int(time.time())}", logdir_path=str(ROOT / "sessions"))
     agent = Agent(ctx, log)
