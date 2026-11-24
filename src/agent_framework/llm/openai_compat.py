@@ -14,13 +14,21 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from urllib.parse import urlparse
 
 import httpx
 
-from agent_framework.llm.base import Finish, LLMChunk, LLMRequest, TextDelta, ToolCallChunk
+from agent_framework.llm.base import (
+    Finish,
+    LLMChunk,
+    LLMRequest,
+    StreamStallError,
+    TextDelta,
+    ToolCallChunk,
+)
 
 _DEFAULT_TIMEOUT = httpx.Timeout(120.0, connect=10.0)
 
@@ -62,12 +70,18 @@ class OpenAICompatProvider:
         base_url: str,
         api_key: str = "",
         transport: httpx.AsyncBaseTransport | None = None,
+        *,
+        first_byte_timeout: float = 30.0,
+        stall_timeout: float = 60.0,
     ) -> None:
         self.model_name = model_name
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         # transport 仅供测试注入（httpx.MockTransport），业务调用不传
         self._transport = transport
+        # F1 看门狗：首字节超时 / 流中停顿超时（秒）
+        self._first_byte_timeout = max(float(first_byte_timeout), 0.0)
+        self._stall_timeout = max(float(stall_timeout), 0.0)
         # 本机/内网地址必须绕过系统代理（如 Clash），否则请求被劫持导致 502
         host = urlparse(base_url).hostname or ""
         self._trust_env = host not in ("localhost", "127.0.0.1", "::1")
@@ -101,7 +115,30 @@ class OpenAICompatProvider:
                         f"LLM 请求失败 HTTP {response.status_code}: {body[:500]}"
                     )
 
-                async for line in self._sse_lines(response):
+                # F1 看门狗：逐行拉取，首字节阶段 / 流中阶段分别限时；
+                # 超时拖出 StreamStallError 而非永挂
+                sse = self._sse_lines(response)
+                got_first_chunk = False
+                while True:
+                    timeout = self._stall_timeout if got_first_chunk else self._first_byte_timeout
+                    if timeout <= 0:
+                        try:
+                            line = await sse.__anext__()
+                        except StopAsyncIteration:
+                            break
+                    else:
+                        try:
+                            line = await asyncio.wait_for(sse.__anext__(), timeout=timeout)
+                        except asyncio.TimeoutError as exc:
+                            raise StreamStallError(
+                                ("首字节超时：服务端 {} 秒内未返回任何流数据"
+                                 if not got_first_chunk else
+                                 "流中停顿超时：{} 秒无新数据").format(timeout),
+                                got_first_chunk=got_first_chunk,
+                            ) from exc
+                        except StopAsyncIteration:
+                            break
+                    got_first_chunk = True
                     event = json.loads(line)
                     choices = event.get("choices") or []
                     if not choices:
