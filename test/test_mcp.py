@@ -57,13 +57,13 @@ def test_mcp_end_to_end():
         await host.amount(McpTools(_config()))
 
         names = {t["function"]["name"] for t in registry.schema()}
-        assert names == {"fake__echo", "fake__fail"}
+        assert names == {"mcp__fake__echo", "mcp__fake__fail"}
 
-        ok = await registry.execute_tool("fake__echo", "c1", {"text": "hi"})
+        ok = await registry.execute_tool("mcp__fake__echo", "c1", {"text": "hi"})
         assert ok.is_error is False
         assert ok.result == "ECHO:hi"
 
-        bad = await registry.execute_tool("fake__fail", "c2", {})
+        bad = await registry.execute_tool("mcp__fake__fail", "c2", {})
         assert bad.is_error is True
         assert "boom" in str(bad.result)
 
@@ -113,8 +113,8 @@ def test_mcp_broken_server_isolated():
 
         assert host.mounted == ["mcp"]
         assert {t["function"]["name"] for t in registry.schema()} == {
-            "good__echo",
-            "good__fail",
+            "mcp__good__echo",
+            "mcp__good__fail",
         }
         assert "broken" in plugin.failures
         assert "good" not in plugin.failures
@@ -126,7 +126,7 @@ def test_mcp_broken_server_isolated():
         assert rows["broken"]["error"]
 
         # 好 server 的工具真的能调
-        ok = await registry.execute_tool("good__echo", "c1", {"text": "yo"})
+        ok = await registry.execute_tool("mcp__good__echo", "c1", {"text": "yo"})
         assert ok.is_error is False and ok.result == "ECHO:yo"
 
         await host.aunmount_all()
@@ -218,10 +218,10 @@ def test_mcp_large_tools_list_single_line():
         await host.amount(plugin)
 
         names = {t["function"]["name"] for t in registry.schema()}
-        assert names == {"big__big", "big__small"}
+        assert names == {"mcp__big__big", "mcp__big__small"}
         assert len(host.mounted) == 1  # 装载未因超限而失败
 
-        ok = await registry.execute_tool("big__small", "c1", {})
+        ok = await registry.execute_tool("mcp__big__small", "c1", {})
         assert ok.is_error is False and ok.result == "ok"
 
         await host.aunmount_all()
@@ -247,8 +247,8 @@ def test_mcp_config_file_plugin_roundtrip(tmp_path):
         await host.amount(plugin)
 
         assert {t["function"]["name"] for t in registry.schema()} == {
-            "on__echo",
-            "on__fail",
+            "mcp__on__echo",
+            "mcp__on__fail",
         }
         rows = {row["name"]: row for row in plugin.status()}
         assert rows["on"]["running"] is True
@@ -331,12 +331,49 @@ def test_mcp_two_servers_tool_prefix():
         await host.amount(plugin)
 
         assert {t["function"]["name"] for t in registry.schema()} == {
-            "a__echo",
-            "a__fail",
-            "b__echo",
-            "b__fail",
+            "mcp__a__echo",
+            "mcp__a__fail",
+            "mcp__b__echo",
+            "mcp__b__fail",
         }
 
         await host.aunmount_all()
+
+    asyncio.run(scenario())
+
+
+def test_mcp_prefix_never_conflicts_with_local_tools():
+    """D2 验收：mcp__ 前缀保证与本地工具名冲突不可能发生。
+
+    本地已注册同名工具 echo，远端也叫 echo——两个工具并存、各归各。
+    """
+
+    async def scenario():
+        from agent_framework.tools import ToolSpec
+
+        ctx = Context()
+        registry = ToolRegistry(ctx)
+        ctx.set_service("tools", registry)
+        host = PluginHost(ctx)
+
+        async def local_echo(args):
+            return "local"
+
+        registry.register(ToolSpec(name="echo", description="本地同名工具"), local_echo)
+
+        await host.amount(McpTools(_config()))
+
+        names = {t["function"]["name"] for t in registry.schema()}
+        assert "echo" in names                    # 本地的还在
+        assert "mcp__fake__echo" in names         # 远端带前缀，不冲突
+
+        ok_local = await registry.execute_tool("echo", "c1", {})
+        assert ok_local.result == "local"
+
+        ok_remote = await registry.execute_tool("mcp__fake__echo", "c2", {"text": "hi"})
+        assert ok_remote.result == "ECHO:hi"
+
+        await host.aunmount_all()
+        assert {t["function"]["name"] for t in registry.schema()} == {"echo"}  # 撤销只撤远端
 
     asyncio.run(scenario())

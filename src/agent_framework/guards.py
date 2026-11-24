@@ -15,6 +15,12 @@
                                     # 可以是 async 函数
 未在表中出现的工具默认放行（最小惊讶原则）。
 
+MCP 工具的规则纪律（D2）：
+- 远端工具名形如 ``mcp__<server>__<tool>``（server 可自命名任何工具）；
+- 守卫规则应使用**精确名**（如 ``"mcp__fs__read_file": "allow"``），
+  慎用通配——server 换个叫 ``get_secrets`` 的工具就会命中
+  ``mcp__fs__get_*`` 类前缀规则，规则与 server 配置不绑定，名字是唯一防线。
+
 用法：
     guards = ToolGuards({"write_file": approve_cb}, audit=True)
     dispose = guards.setup(ctx)

@@ -6,7 +6,7 @@
 - 工具：tools/list 拿工具清单（name/description/inputSchema）；
         tools/call 调用，结果在 result.content（text 项拼接），isError 标记失败。
 
-可管理（一个插件管 N 个 server）：
+    可管理（一个插件管 N 个 server）：
 - 声明走**配置文件**（``--mcp-config mcp_servers.json``，契约见 load_mcp_config），
   每个 server 一个条目，``enabled`` 开关单独控制；
 - **失败隔离**：单个 server 启动失败只记入 status（其余 server 照常），
@@ -20,7 +20,10 @@
 - ``McpTools({"servers": {...}})`` / ``McpTools({"mcpServers": {...}})``（内联 dict）
 - ``McpTools([McpServerConfig(...)])``
 - ``await host.amount(plugin)`` 装载（需要启动子进程，是异步插件）
-- 远端工具在本地的名字：``<server>__<tool>``，避免多服务重名。
+- 远端工具在本地的名字：``mcp__<server>__<tool>``（D2，对齐 Claude Code）。
+  ``mcp__`` 前缀保证与本地工具名不可能冲突；**server 可自命名任何工具**，
+  守卫规则应使用精确名（如 ``mcp__fs__read_file``），慎用通配——
+  ``mcp__x__get_*`` 类规则可能意外放行同名前缀的任意工具。
 - MCP 工具返回 isError 时抛 ``McpToolError``，由 ToolRegistry 转成
   is_error 结果回灌给模型（与本地工具失败语义一致）。
 """
@@ -501,7 +504,8 @@ class McpTools:
         disposers: list[Callable[[], None]] = []
         try:
             for tool in server.tools:
-                local_name = f"{config.name}__{tool['name']}"
+                # D2：mcp__<server>__<tool>，前缀保证与本地工具名不冲突
+                local_name = f"mcp__{config.name}__{tool['name']}"
                 spec = ToolSpec(
                     name=local_name,
                     description=tool.get("description") or f"MCP tool {tool['name']}",
@@ -520,7 +524,7 @@ class McpTools:
         self._running[name] = server
         self._disposers[name] = disposers
         self._failures.pop(name, None)
-        return f"[{name}] 已启动，注册工具 {len(disposers)} 个（前缀 {name}__）"
+        return f"[{name}] 已启动，注册工具 {len(disposers)} 个（前缀 mcp__{name}__）"
 
     async def stop(self, name: str) -> str:
         """停止单个 server 并撤销其工具注册。"""

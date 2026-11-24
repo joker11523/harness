@@ -2,7 +2,7 @@
 
 ## 功能
 
-连接 stdio 传输的 MCP server，把远端工具映射为本地 `<server>__<tool>` 注册进工具表（避免多服务重名）。
+连接 stdio 传输的 MCP server，把远端工具映射为本地 `mcp__<server>__<tool>` 注册进工具表（避免多服务重名、与本地工具冲突不可发生）。**守卫规则用精确名**——server 可自命名任何工具，`mcp__x__get_*` 类通配可能意外放行。
 
 一个插件实例管理 N 个 server：
 
