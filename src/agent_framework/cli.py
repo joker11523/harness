@@ -1,13 +1,24 @@
 """CLI / REPL：deepseek-harness-python 的交互入口。
 
 用法（PowerShell，项目根目录）：
-    $env:LLM_API_KEY = "your_api_key_here"
     F:\\anaconda\\envs\\deepseek-harness-python\\python.exe -m agent_framework.cli
+
+模型配置来源（优先级高 → 低）：
+    1. 命令行显式参数 --provider/--model/--base-url（单项覆盖）；
+    2. models.json 命中的配置（``current`` 指定的那套；REPL 里
+       ``/model add``、``/model <配置名>`` 会写入 current，下次启动自动使用）；
+    3. 环境变量 LLM_PROVIDER/LLM_MODEL/LLM_BASE_URL/LLM_API_KEY；
+    4. 内置默认（openai + chat-lite @ http://127.0.0.1:10000/v1）。
+
+首次使用：设 ``$env:LLM_API_KEY = "..."`` 启动一次，REPL 里 ``/model add``
+保存网关配置后，之后启动直接读 models.json，不再依赖环境变量。
 
     # 常用参数
     ... -m agent_framework.cli --prompt "你好"          # headless：跑一轮就退出
     ... -m agent_framework.cli --session s-12345        # 接续指定会话（REPL）
     ... -m agent_framework.cli --workspace ./workspace  # 指定 fs/shell 工作区
+    ... -m agent_framework.cli --skills "a;b"           # 多个技能目录（分号分隔）
+    ... -m agent_framework.cli --mcp-config mcp_servers.json  # 多 MCP server 配置
     ... -m agent_framework.cli --no-skills              # 不装载技能
     ... -m agent_framework.cli --plain                  # 关闭流式逐字打印
 
@@ -15,8 +26,10 @@ REPL 内置命令（以 / 开头的输入）：
     /help          命令帮助
     /tools         列出当前装载的工具
     /plugins       列出当前装载的插件
+    /mcp           MCP server 状态表；/mcp on|off <server> 运行时启停
+    /skills        技能清单；/skills refresh 热刷新
     /events        打印当前会话的事件序列（审计）
-    /sessions      列出历史会话文件
+    /sessions      列出历史会话（sqlite 会话库）
     /clear         开新会话（清上下文，日志另起文件）
     /exit          退出（也可 Ctrl+C / Ctrl+D）
 """
@@ -27,7 +40,9 @@ import asyncio
 import json
 import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlparse
 
 from agent_framework import Context
 from agent_framework.agent_loop import Agent
@@ -45,6 +60,7 @@ from agent_framework.plugins.loader import (
     PluginManifest,
     load_plugins,
 )
+from agent_framework.plugins.mcp import McpConfigError, McpTools
 from agent_framework.plugins.repeat_tool_reminder import RepeatToolReminder
 from agent_framework.plugins.shell_tools import ShellTools
 from agent_framework.plugins.skill_tools import SkillTools
@@ -63,6 +79,177 @@ from agent_framework.tools import ToolRegistry
 
 DEFAULT_SKILLS_DIR = r"C:\Users\dell\.config\TeleAgent\skills"
 
+# ---------------------------------------------------------------------------
+# models.json：多套模型配置（启动解析 + /model 命令共用契约）
+# ---------------------------------------------------------------------------
+
+_MODELS_FILE_NAME = "models.json"
+_MODELS_CURRENT_KEY = "current"    # 启动用的配置名（/model 切换/add 时写入）
+_MODELS_PROFILES_KEY = "profiles"  # 配置名 → {base_url, api_key, model, provider}
+
+
+@dataclass(frozen=True)
+class StartupLLM:
+    """启动解析结果。
+
+    ``profile``：命中的 models.json 配置名（None=环境变量/默认值链路）；
+    ``notes``：启动提示（回退原因/自动选中说明），REPL 模式由 main 打印。
+    """
+
+    provider: str
+    model: str
+    base_url: str
+    api_key: str
+    profile: str | None = None
+    notes: tuple[str, ...] = ()
+
+
+def load_models_file(path: str | Path) -> tuple[str | None, dict[str, dict]]:
+    """读 models.json → (current, profiles)；坏格式 fail loud（ValueError）。
+
+    支持两种格式：
+    - 新格式（save_models_file 落盘形态）：
+      ``{"current": "my-gw", "profiles": {"my-gw": {base_url, api_key, model, provider}}}``；
+    - 旧格式（顶层直接是 配置名→配置 的扁平结构）：自动视为 profiles
+      （current=None），下次保存升级为新格式。
+
+    规则：``current`` 指向不存在的配置名时视为 None（切换时重写，不在此报错）。
+    """
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None, {}
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"无法解析: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("顶层必须是 JSON 对象")
+    if isinstance(data.get(_MODELS_PROFILES_KEY), dict):
+        raw_profiles = data[_MODELS_PROFILES_KEY]
+        current = data.get(_MODELS_CURRENT_KEY)
+        if current is not None:
+            if not isinstance(current, str):
+                raise ValueError(f"{_MODELS_CURRENT_KEY!r} 必须是字符串（配置名）")
+            if current not in raw_profiles:
+                current = None  # 指向失效：当未指定处理（/model 切换时重写）
+    else:
+        raw_profiles = data  # 旧扁平格式：顶层即 配置名→配置
+        current = None
+    profiles: dict[str, dict] = {}
+    for name, entry in raw_profiles.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"配置 [{name}] 必须是 JSON 对象")
+        profiles[name] = entry
+    return current, profiles
+
+
+def save_models_file(path: str | Path, current: str | None, profiles: dict[str, dict]) -> None:
+    """落盘 models.json（统一写新格式 {current, profiles}；旧扁平格式就此升级）。"""
+    Path(path).write_text(
+        json.dumps(
+            {_MODELS_CURRENT_KEY: current, _MODELS_PROFILES_KEY: profiles},
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+
+def resolve_startup_llm(
+    *,
+    provider_arg: str | None,
+    model_arg: str | None,
+    base_url_arg: str | None,
+    models_file: Path,
+) -> StartupLLM:
+    """启动模型配置解析（models.json 命中优先，显式参数单项覆盖）。
+
+    优先级（高 → 低）：
+    1. 命令行显式参数 --provider/--model/--base-url（单项覆盖）；
+    2. models.json 命中的配置（``current`` 指定；未指定且仅一套时唯一自动选中），
+       api_key 以命中配置为准（非空即用，环境变量不再覆盖）；
+    3. 环境变量 LLM_PROVIDER/LLM_MODEL/LLM_BASE_URL/LLM_API_KEY；
+    4. 内置默认（openai + chat-lite @ http://127.0.0.1:10000/v1）。
+
+    models.json 解析失败/无命中 → 回退 3/4（提示进 notes，不拦启动）；
+    ollama 最终缺 model/base_url、openai 非本机缺 key → 打印原因并 SystemExit(2)。
+    """
+    notes: list[str] = []
+    try:
+        current, profiles = load_models_file(models_file)
+    except ValueError as exc:
+        notes.append(f"[启动] ⚠ models.json 读取失败（{exc}），已忽略，改用环境变量/默认配置")
+        current, profiles = None, {}
+
+    name: str | None = None
+    entry: dict = {}
+    if profiles:
+        if current in profiles:
+            name, entry = current, profiles[current]
+        elif len(profiles) == 1:
+            name = next(iter(profiles))
+            entry = profiles[name]
+            notes.append(f"[启动] models.json 未指定 current，唯一配置 [{name}] 自动选中")
+        else:
+            notes.append(
+                f"[启动] models.json 有 {len(profiles)} 套配置但未指定 current"
+                f"（{', '.join(profiles)}），改用环境变量/默认配置；"
+                f"REPL 里 /model <配置名> 切换后，下次启动自动使用"
+            )
+
+    provider = (
+        provider_arg
+        or (entry.get("provider") if entry else None)
+        or os.environ.get("LLM_PROVIDER")
+        or "openai"
+    )
+    model = (
+        model_arg
+        or (entry.get("model") if entry else None)
+        or os.environ.get("LLM_MODEL")
+        or ""
+    )
+    base_url = (
+        base_url_arg
+        or (entry.get("base_url") if entry else None)
+        or os.environ.get("LLM_BASE_URL")
+        or ""
+    )
+    api_key = (
+        (entry.get("api_key") if entry else None)
+        or os.environ.get("LLM_API_KEY")
+        or ""
+    )
+
+    if provider == "ollama":
+        # 本地 Ollama：无需 api-key；但模型与地址必须最终有值，不设默认。
+        if not model or not base_url:
+            print(
+                "使用 --provider ollama 需显式配置："
+                "--model <本地模型名> --base-url <如 http://127.0.0.1:11434/v1>"
+                "（或 models.json / 环境变量 LLM_MODEL / LLM_BASE_URL）"
+            )
+            sys.exit(2)
+    else:
+        model = model or "chat-lite"
+        base_url = base_url or "http://127.0.0.1:10000/v1"
+        if not api_key:
+            host = urlparse(base_url).hostname or ""
+            if host not in ("localhost", "127.0.0.1", "::1"):
+                print(
+                    "缺少 key：请在 models.json 命中配置里填 api_key，"
+                    "或设置环境变量 LLM_API_KEY，或用 --provider ollama 走本地无 key 模型"
+                )
+                sys.exit(2)
+
+    return StartupLLM(
+        provider=provider,
+        model=model,
+        base_url=base_url,
+        api_key=api_key,
+        profile=name,
+        notes=tuple(notes),
+    )
+
 
 # ---------------------------------------------------------------------------
 # 装配：一次把服务与插件装好
@@ -76,7 +263,7 @@ class App:
         *,
         workspace: Path,
         sessions_dir: Path,
-        skills_dir: Path | None,
+        skills_dirs: list[Path] | None,
         api_key: str,
         base_url: str,
         model: str,
@@ -85,6 +272,7 @@ class App:
         plugins_dir: Path | None = None,
         db_sources_file: Path | None = None,
         db_permissions_file: Path | None = None,
+        mcp_config_file: Path | None = None,
         color: bool = True,
     ) -> None:
         self.ctx = Context()
@@ -92,7 +280,7 @@ class App:
         self._base_url = base_url
         self._api_key = api_key
         self._provider_kind = provider
-        self._models_file = models_file or (workspace.parent / "models.json")
+        self._models_file = models_file or (workspace.parent / _MODELS_FILE_NAME)
 
         if provider == "ollama":
             llm_provider = OllamaProvider(model_name=model, base_url=base_url)
@@ -105,7 +293,7 @@ class App:
             "你是一个通用智能体（deepseek-harness-python），可以读写文件、执行命令、联网搜索。",
             "用户不在意你的内部实现，直接完成任务并简短汇报。",
         ]
-        if skills_dir:
+        if skills_dirs:
             sections.append("需要方法指导时可查阅技能（list_skills）。")
         provider = SystemPromptProvider(*sections)
 
@@ -136,18 +324,47 @@ class App:
         self._mount_builtin(WebTools())
         self.host.mount(ToolGuards({"run_command": "allow"}, audit=False))
         self._mount_builtin(RepeatToolReminder())
-        if skills_dir and Path(skills_dir).is_dir():
-            self._mount_builtin(SkillTools(skills_dir))
+        self.skill_tools: SkillTools | None = None
+        if skills_dirs:
+            self._mount_skills(skills_dirs)
+        self.mcp: McpTools | None = None
+        if mcp_config_file:
+            self._mount_mcp(mcp_config_file)
         self.session_log: SessionLog | None = None
         self.agent: Agent | None = None
         self.sessions_dir = sessions_dir
         self.workspace = workspace
+        # 旧版 *.jsonl 会话一次性导入 sqlite（幂等；无旧文件时零开销）
+        SessionLog.migrate_legacy_jsonl(sessions_dir)
         # 数据库工具：显式提供 --db-sources 才装载（无配置零开销）
         # 放在 workspace/sessions_dir 就绪之后（构造需要）
         if db_sources_file:
             self._mount_db_tools(db_sources_file, db_permissions_file)
         # 外部插件扫描放在 workspace/sessions_dir 就绪之后（config 要用到）
         self._collect_external_plugins(plugins_dir)
+
+    def _mount_skills(self, skills_dirs: list[Path]) -> None:
+        """装载技能插件（多目录合并）；扫描容错——坏技能/重名/坏目录进警告。"""
+        existing = [d for d in skills_dirs if Path(d).is_dir()]
+        for missing in [d for d in skills_dirs if not Path(d).is_dir()]:
+            self._load_warnings.append(f"技能目录不存在: {missing}")
+        if not existing:
+            return
+        try:
+            plugin = SkillTools(existing)
+        except Exception as exc:
+            self._load_warnings.append(f"skill_tools 未装载: {exc}")
+            return
+        self.skill_tools = plugin
+        self._mount_builtin(plugin)
+        self._load_warnings.extend(f"skill_tools: {w}" for w in plugin.warnings)
+
+    def _mount_mcp(self, config_file: Path) -> None:
+        """构造 MCP 插件（配置解析 fail loud 进警告）；进程启动在 mount_external_plugins。"""
+        try:
+            self.mcp = McpTools(config_file)
+        except (McpConfigError, ValueError) as exc:
+            self._load_warnings.append(f"mcp 未装载: {exc}")
 
     def _mount_db_tools(
         self, sources_file: Path, permissions_file: Path | None
@@ -197,7 +414,7 @@ class App:
             self._load_warnings.append(f"外部插件 {name} 装载失败: {reason}")
 
     async def mount_external_plugins(self) -> None:
-        """装载扫描到的外部插件（amount 对同步/异步插件都兼容）。"""
+        """装载扫描到的外部插件与 MCP（amount 对同步/异步插件都兼容）。"""
         pending, self._pending_plugins = self._pending_plugins, []
         for item in pending:
             try:
@@ -209,6 +426,19 @@ class App:
                 continue
             self._manifests[item.manifest.name] = item.manifest
             self._external.add(item.manifest.name)
+
+        # MCP 插件：setup 是异步（起子进程），失败隔离在插件内部（status 可见）
+        if self.mcp is not None:
+            try:
+                await self.host.amount(self.mcp)
+            except Exception as exc:
+                self._load_warnings.append(
+                    f"mcp 插件装载失败: {type(exc).__name__}: {exc}"
+                )
+                self.mcp = None
+                return
+            for name, error in self.mcp.failures.items():
+                self._load_warnings.append(f"mcp server {name} 启动失败: {error}")
 
     def _load_agents_md(self, workspace: Path) -> str | None:
         """读 AGENTS.md（cwd 优先，其次 workspace）；不存在/为空返回 None。"""
@@ -285,6 +515,62 @@ class App:
             lines.append(f"外部插件目录: {self._plugins_dir}")
         return "\n".join(lines)
 
+    async def cmd_mcp(self, arg: str = "") -> str:
+        """MCP 管理：无参列状态；``/mcp on|off <server>`` 运行时启停。"""
+        if self.mcp is None:
+            return "MCP 插件未装载（启动参数 --mcp-config <mcp_servers.json>，契约见 mcp 插件 README）"
+        arg = arg.strip()
+        if not arg:
+            source = f"（配置: {self.mcp.config_path}）" if self.mcp.config_path else ""
+            lines = [f"MCP server 状态{source}:"]
+            for row in self.mcp.status():
+                if row["running"]:
+                    state = "运行中"
+                elif not row["enabled"]:
+                    state = "禁用"
+                else:
+                    state = "未运行"
+                lines.append(
+                    f"  - {row['name']}  [{state}]  工具 {row['tools']} 个  {row['command']}"
+                )
+                if row["error"]:
+                    lines.append(f"      ⚠ {row['error']}")
+            lines.append("启停: /mcp on <server> | /mcp off <server>")
+            return "\n".join(lines)
+
+        parts = arg.split()
+        if len(parts) != 2 or parts[0] not in ("on", "off"):
+            return "用法: /mcp（状态）| /mcp on <server> | /mcp off <server>"
+        action, name = parts
+        if action == "on":
+            return await self.mcp.start(name)
+        return await self.mcp.stop(name)
+
+    def cmd_skills(self, arg: str = "") -> str:
+        """技能管理：无参列清单；``/skills refresh`` 热刷新。"""
+        plugin = self.skill_tools
+        if plugin is None:
+            return "技能插件未装载（--skills <目录;目录...> 指定，'none' 关闭）"
+        if arg.strip().lower() == "refresh":
+            warnings = plugin.refresh()
+            lines = [f"已刷新: 技能 {len(plugin.skills)} 个（来源: {plugin.sources}）"]
+            lines.extend(f"  ⚠ {w}" for w in warnings)
+            return "\n".join(lines)
+
+        lines = [f"技能数: {len(plugin.skills)}（来源: {', '.join(str(s) for s in plugin.sources)}）"]
+        for entry in plugin.skills.values():
+            brief = entry.description.replace("\n", " ").strip()
+            if len(brief) > 60:
+                brief = brief[:60] + "…"
+            lines.append(f"  - {entry.name}: {brief}")
+            lines.append(f"      {entry.path}")
+        if plugin.disabled:
+            lines.append(
+                f"已禁用（frontmatter enabled: false）: {', '.join(plugin.disabled)}"
+            )
+        lines.append("刷新: /skills refresh（新增技能无需重启）")
+        return "\n".join(lines)
+
     def cmd_events(self, arg: str = "") -> str:
         """事件审计：默认树状人类可读视图；``/events json`` 看原始 JSONL。"""
         assert self.session_log is not None
@@ -303,42 +589,22 @@ class App:
         return "未找到 AGENTS.md（查找位置: 当前目录、workspace；创建后重启生效）"
 
     def _session_summaries(self) -> list[dict]:
-        """扫描 sessions 目录，为每个会话文件取摘要（时间/事件数/首条用户消息）。"""
-        import json as _json
+        """从 sqlite 会话库取每个会话的摘要（新→旧：时间/事件数/首条用户消息）。"""
         from datetime import datetime
 
         items = []
-        for path in sorted(self.sessions_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True):
-            event_count = 0
-            first_user = ""
-            last_user = ""
-            mtime = datetime.fromtimestamp(path.stat().st_mtime).strftime("%m-%d %H:%M")
+        for s in SessionLog.list_sessions(self.sessions_dir):
             try:
-                with path.open("r", encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            obj = _json.loads(line)
-                        except _json.JSONDecodeError:
-                            continue
-                        event_count += 1
-                        if obj.get("type") == "user/message":
-                            content = obj.get("content", "")
-                            if not first_user:
-                                first_user = content
-                            last_user = content
-            except OSError:
-                continue
-            is_sub = "-sub" in path.stem
+                mtime = datetime.fromisoformat(s["last_ts"]).astimezone().strftime("%m-%d %H:%M")
+            except ValueError:
+                mtime = "--/-- --:--"
             items.append({
-                "id": path.stem,
-                "events": event_count,
+                "id": s["id"],
+                "events": s["events"],
                 "mtime": mtime,
-                "preview": (first_user or "（无用户消息）")[:24],
-                "last": (last_user or "")[:24],
-                "is_sub": is_sub,
+                "preview": s["preview"],
+                "last": s["last"],
+                "is_sub": s["is_sub"],
             })
         return items
 
@@ -400,19 +666,12 @@ class App:
 
     # ---- models.json：多套模型配置的持久化 ----
 
-    def _load_models_config(self) -> dict:
-        if not self._models_file.is_file():
-            return {}
-        try:
-            data = json.loads(self._models_file.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except (OSError, json.JSONDecodeError):
-            return {}
+    def _load_models_config(self) -> tuple[str | None, dict[str, dict]]:
+        """读 models.json（坏格式 fail loud，由调用方转提示）。"""
+        return load_models_file(self._models_file)
 
-    def _save_models_config(self, config: dict) -> None:
-        self._models_file.write_text(
-            json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+    def _save_models_config(self, current: str | None, profiles: dict[str, dict]) -> None:
+        save_models_file(self._models_file, current, profiles)
 
     async def _test_model(
         self, base_url: str, api_key: str, model: str, provider: str = "openai"
@@ -459,10 +718,13 @@ class App:
         self.ctx.set_service("llm", llm)
 
     async def cmd_model(self, arg: str) -> str:
-        """/model：无参列出；/model add 新增配置（测通后保存）；/model <名称> 切换。"""
+        """/model：无参列出；/model add 新增（测通后保存并设为启动配置）；/model <名称|模型名> 切换。"""
         provider = self.ctx.get_service("llm")
         arg = arg.strip()
-        saved = self._load_models_config()
+        try:
+            startup_current, profiles = self._load_models_config()
+        except ValueError as exc:
+            return f"models.json 解析失败: {exc}（文件: {self._models_file}，修复后重试）"
 
         # ---- 新增配置：交互填写 → 测连通 → 保存并切换 ----
         if arg == "add":
@@ -483,16 +745,16 @@ class App:
             ok, detail = await self._test_model(base_url, api_key, model, provider)
             if not ok:
                 return f"✗ 未通过，不保存。原因: {detail}"
-            saved[name] = {
+            profiles[name] = {
                 "base_url": base_url,
                 "api_key": api_key,
                 "model": model,
                 "provider": provider,
             }
-            self._save_models_config(saved)
-            self._apply_model_config(name, saved[name])
+            self._save_models_config(name, profiles)  # 记为启动配置，下次启动自动使用
+            self._apply_model_config(name, profiles[name])
             return (
-                f"✓ [{name}] 已保存并切换: {model} @ {base_url}\n"
+                f"✓ [{name}] 已保存并切换（已设为启动配置，重启自动生效）: {model} @ {base_url}\n"
                 f"  配置文件: {self._models_file}（含明文 api-key，勿提交版本库/外传）"
             )
 
@@ -509,19 +771,27 @@ class App:
                 lines += [f"  - {m}" + (" ← 当前" if m == current else "") for m in available]
             else:
                 lines.append("（网关模型列表获取失败，可直接指定名称切换）")
-            if saved:
+            if profiles:
                 lines.append(f"已保存配置（{self._models_file.name}）:")
-                for name, entry in saved.items():
-                    mark = " ← 当前" if entry.get("model") == current and entry.get("base_url") == self._base_url else ""
-                    lines.append(f"  - {name}: {entry.get('model')} @ {entry.get('base_url')}{mark}")
-            lines.append("切换: /model <模型名|配置名>   新增: /model add")
+                for name, entry in profiles.items():
+                    running = " ← 当前" if entry.get("model") == current and entry.get("base_url") == self._base_url else ""
+                    startup = " ← 启动配置" if name == startup_current else ""
+                    lines.append(f"  - {name}: {entry.get('model')} @ {entry.get('base_url')}{running}{startup}")
+            lines.append("切换: /model <模型名|配置名>（配置切换会记为启动配置，重启生效）   新增: /model add")
             return "\n".join(lines)
 
-        # ---- 切换：已保存配置 → 重建 provider；否则只换模型名 ----
-        if arg in saved:
-            self._apply_model_config(arg, saved[arg])
-            entry = saved[arg]
-            return f"已切换到配置 [{arg}]: {entry.get('model')} @ {entry.get('base_url')}"
+        # ---- 切换：已保存配置 → 重建 provider 并记为启动配置；否则只换模型名 ----
+        if arg in profiles:
+            self._apply_model_config(arg, profiles[arg])
+            entry = profiles[arg]
+            try:
+                self._save_models_config(arg, profiles)
+            except OSError as exc:
+                return f"已切换到配置 [{arg}]，但启动配置写入失败: {exc}"
+            return (
+                f"已切换到配置 [{arg}]: {entry.get('model')} @ {entry.get('base_url')}\n"
+                f"  已记为启动配置（{self._models_file}），重启自动生效"
+            )
 
         old = provider.model_name
         provider.model_name = arg
@@ -645,6 +915,14 @@ async def repl(app: App, plain: bool, session_id: str | None) -> None:
             parts = line.split(maxsplit=1)
             print(app.cmd_events(parts[1] if len(parts) > 1 else ""))
             continue
+        if line.startswith("/mcp"):
+            parts = line.split(maxsplit=1)
+            print(await app.cmd_mcp(parts[1] if len(parts) > 1 else ""))
+            continue
+        if line.startswith("/skills"):
+            parts = line.split(maxsplit=1)
+            print(app.cmd_skills(parts[1] if len(parts) > 1 else ""))
+            continue
         if line in commands:
             print(commands[line]())
             continue
@@ -674,11 +952,13 @@ _HELP = """可用命令:
   /help      显示本帮助
   /tools     列出装载的工具
   /plugins   列出装载的插件（名称/版本/内置或外部/工具清单）
+  /mcp       MCP server 状态表；/mcp on|off <server> 运行时启停
+  /skills    技能清单（名称/简述/来源）；/skills refresh 热刷新
   /events    查看当前会话事件序列（树状人类可读；/events json 看原始 JSONL）
   /sessions  列出历史会话（带序号/时间/事件数/首句预览）
   /resume N  恢复第 N 号历史会话（也可用 /resume <会话id>）
-  /model     查看/切换模型（无参列出，/model <模型名|配置名> 切换）
-  /model add 新增模型配置（填 api-key/url/模型名，测通后保存并切换）
+  /model     查看/切换模型（无参列出；/model <配置名> 切换并记为启动配置，重启生效）
+  /model add 新增模型配置（填 api-key/url/模型名，测通后保存，并设为启动配置）
   /agents    查看已加载的 AGENTS.md 项目须知
   /clear     开新会话
   /exit      退出"""
@@ -696,17 +976,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--session", help="REPL 模式下恢复指定会话 id")
     parser.add_argument("--workspace", default=str(root / "workspace"), help="fs/shell 工作区")
     parser.add_argument("--sessions", default=str(root / "sessions"), help="会话日志目录")
-    parser.add_argument("--skills", default=DEFAULT_SKILLS_DIR, help="技能目录（'none' 关闭）")
+    parser.add_argument("--skills", default=DEFAULT_SKILLS_DIR,
+                        help="技能目录，支持多个（分号分隔），'none' 关闭")
     parser.add_argument("--provider", choices=("openai", "ollama"),
-                        default=os.environ.get("LLM_PROVIDER", "openai"),
-                        help="LLM provider：openai(兼容网关) 或 ollama(本地无 key)")
+                        default=None,
+                        help="LLM provider：openai(兼容网关) 或 ollama(本地无 key)；缺省读 models.json，其次 LLM_PROVIDER，最终 openai")
     parser.add_argument("--model", default=None,
-                        help="模型名（取 LLM_MODEL；openai 兜底 chat-lite；ollama 必须显式指定）")
+                        help="模型名（优先级: 本参数 > models.json > LLM_MODEL；openai 最终兜底 chat-lite；ollama 必须最终有值）")
     parser.add_argument("--base-url", default=None,
-                        help="LLM 基址（取 LLM_BASE_URL；openai 兜底 127.0.0.1:10000/v1；ollama 必须显式指定）")
-    parser.add_argument("--models-file", default=None, help="多套模型配置文件（默认 项目根/models.json）")
+                        help="LLM 基址（优先级: 本参数 > models.json > LLM_BASE_URL；openai 最终兜底 127.0.0.1:10000/v1；ollama 必须最终有值）")
+    parser.add_argument("--models-file", default=None,
+                        help="多套模型配置文件（默认 项目根/models.json；启动自动读取 current 指定的配置）")
     parser.add_argument("--plugins-dir", default=None,
                         help="外部插件目录：每个子目录一个插件（plugin.json + plugin.py），装载=执行其代码")
+    parser.add_argument("--mcp-config", default=None, metavar="FILE",
+                        help="MCP 多 server 配置文件（mcp_servers.json）；提供后装载 mcp 插件")
     parser.add_argument("--db-sources", default=None, metavar="FILE",
                         help="数据库工具数据源配置（db_sources.json）；提供后装载 db_tools 插件")
     parser.add_argument("--db-permissions", default=None, metavar="FILE",
@@ -718,44 +1002,44 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
 
-    provider_kind = args.provider
-    if provider_kind == "ollama":
-        # 本地 Ollama：无需 api-key；但模型与地址必须显式配置，不设默认。
-        model = args.model or os.environ.get("LLM_MODEL")
-        base_url = args.base_url or os.environ.get("LLM_BASE_URL")
-        api_key = os.environ.get("LLM_API_KEY", "")
-        if not model or not base_url:
+    workspace = Path(args.workspace)
+    models_file = (
+        Path(args.models_file) if args.models_file
+        else workspace.parent / _MODELS_FILE_NAME
+    )
+    llm = resolve_startup_llm(
+        provider_arg=args.provider,
+        model_arg=args.model,
+        base_url_arg=args.base_url,
+        models_file=models_file,
+    )
+    if not args.prompt:  # REPL 打印配置来源；headless 保持 stdout 纯净只输出答案
+        for note in llm.notes:
+            print(note)
+        if llm.profile is not None:
             print(
-                "使用 --provider ollama 需显式配置："
-                "--model <本地模型名> --base-url <如 http://127.0.0.1:11434/v1>"
-                "（或设置 LLM_MODEL / LLM_BASE_URL）"
+                f"[启动] 模型配置 [{llm.profile}]（models.json）: "
+                f"{llm.model} @ {llm.base_url}（provider {llm.provider}）"
             )
-            sys.exit(2)
-    else:
-        model = args.model or os.environ.get("LLM_MODEL") or "chat-lite"
-        base_url = args.base_url or os.environ.get("LLM_BASE_URL") or "http://127.0.0.1:10000/v1"
-        api_key = os.environ.get("LLM_API_KEY")
-        if not api_key:
-            from urllib.parse import urlparse
-            host = urlparse(base_url).hostname or ""
-            if host not in ("localhost", "127.0.0.1", "::1"):
-                print("缺少 key：请设置环境变量 LLM_API_KEY，或用 --provider ollama 走本地无 key 模型")
-                sys.exit(2)
-            api_key = ""  # 本机 OpenAI 兼容服务（LM Studio/vLLM 等）可无 key
 
-    skills_dir = None if args.skills.lower() in ("none", "") else Path(args.skills)
+    raw_skills = args.skills.strip()
+    if raw_skills.lower() in ("none", ""):
+        skills_dirs = None
+    else:
+        skills_dirs = [Path(p) for p in raw_skills.split(";") if p.strip()] or None
     app = App(
-        workspace=Path(args.workspace),
+        workspace=workspace,
         sessions_dir=Path(args.sessions),
-        skills_dir=skills_dir,
-        api_key=api_key,
-        base_url=base_url,
-        model=model,
-        provider=provider_kind,
-        models_file=Path(args.models_file) if args.models_file else None,
+        skills_dirs=skills_dirs,
+        api_key=llm.api_key,
+        base_url=llm.base_url,
+        model=llm.model,
+        provider=llm.provider,
+        models_file=models_file,
         plugins_dir=Path(args.plugins_dir) if args.plugins_dir else None,
         db_sources_file=Path(args.db_sources) if args.db_sources else None,
         db_permissions_file=Path(args.db_permissions) if args.db_permissions else None,
+        mcp_config_file=Path(args.mcp_config) if args.mcp_config else None,
         color=supports_color() and not args.plain,
     )
 
