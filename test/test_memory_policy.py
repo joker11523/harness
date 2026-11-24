@@ -75,3 +75,61 @@ class TestBudget:
         run(plugin._on_turn_started({"user_input": "完全无关的问题"}))
 
         assert "相关记忆" not in provider.build()
+
+
+# ---------------------------------------------------------------------------
+# C2 记忆分类与排序（不可推导的隐性知识优先）
+# ---------------------------------------------------------------------------
+
+class TestMemoryKinds:
+    def test_add_rule_always_recalled_on_top(self, tmp_path):
+        """add_rule 的规则条目：无关查询也召回，且排最前。"""
+        _, provider, backend, plugin = make_env(tmp_path)
+
+        run(plugin.add_rule("部署走华为 ARM64 离线包，永远不要在线 pip 安装依赖"))
+
+        run(plugin._on_turn_started({"user_input": "今天天气怎么样"}))   # 无关查询
+
+        text = provider.build()
+        assert "永远不要在线 pip" in text            # 无关也注入（always_load）
+
+    def test_rule_ranked_above_relevant_facts(self, tmp_path):
+        """规则（gotcha）置顶，高相关普通记忆排后。"""
+        _, _, backend, plugin = make_env(tmp_path)
+
+        run(plugin.add_rule("永远不要把凭证写进仓库"))
+        run(backend.remember("凭证管理的密钥放在环境变量"))
+        run(backend.remember("密钥轮换周期是 90 天"))
+
+        hits = run(backend.recall("密钥", top_k=5))
+
+        assert hits[0]["text"] == "永远不要把凭证写进仓库"   # always_load 置顶
+        assert hits[0]["metadata"]["always_load"] is True
+        assert any("环境变量" in h["text"] for h in hits[1:])  # 相关事实随后
+
+    def test_gotcha_beats_higher_scored_fact(self, tmp_path):
+        """同为相关命中时：gotcha（隐性知识）优先于高分的普通 fact。"""
+        _, _, backend, plugin = make_env(tmp_path)
+
+        run(backend.remember(
+            "旧接口返回 XML，但坑在于 Content-Type 却标 json（别重构 auth 模块）",
+            {"kind": "gotcha"},
+        ))
+        run(backend.remember("XML 是可扩展标记语言 XML 是可扩展标记语言", {"kind": "fact"}))
+
+        hits = run(backend.recall("XML", top_k=5))
+        hits = plugin._order_hits(hits)
+
+        assert "坑在于" in hits[0]["text"]              # gotcha 优先
+
+    def test_rule_persists_across_backend_reopen(self, tmp_path):
+        """规则持久化：后端重开（新进程）仍无条件召回。"""
+        store = tmp_path / "memory" / "m.jsonl"
+        backend = JsonlMemory(store)
+        plugin = MemoryPlugin(backend)
+        run(plugin.add_rule("生产主线只认 Gitee main，别动别推"))
+
+        fresh = JsonlMemory(store)                     # 模拟重启
+        hits = run(fresh.recall("随便什么查询", top_k=3))
+
+        assert hits and hits[0]["text"] == "生产主线只认 Gitee main，别动别推"

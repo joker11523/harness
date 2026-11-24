@@ -47,15 +47,25 @@ class JsonlMemory:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
     async def recall(self, query: str, top_k: int = 5) -> list[dict[str, Any]]:
-        """n-gram Jaccard 检索 top_k。"""
+        """n-gram Jaccard 检索 top_k。
+
+        C2 分类语义：``metadata.always_load=True`` 的条目（"never do X" 类规则）
+        **无条件命中**并置顶（不看查询相关性）——安全规则不能靠相似度碰运气。
+        其余条目按相关性打分。
+        """
         if top_k <= 0:
             return []
         query_grams = _bigrams(query)
-        if not query_grams:
-            return []
 
+        always_hits: list[dict[str, Any]] = []
         scored: list[tuple[float, dict[str, Any]]] = []
         for entry in self._iter_entries():
+            metadata = entry.get("metadata") or {}
+            if metadata.get("always_load"):
+                always_hits.append(entry)
+                continue
+            if not query_grams:
+                continue
             grams = _bigrams(entry["text"])
             if not grams:
                 continue
@@ -64,10 +74,16 @@ class JsonlMemory:
                 scored.append((score, entry))
 
         scored.sort(key=lambda pair: (-pair[0], pair[1]["id"]))
-        return [
-            {"text": e["text"], "score": round(s, 4), "metadata": e["metadata"]}
-            for s, e in scored[:top_k]
+        results = [
+            {"text": e["text"], "score": 1.0, "metadata": e["metadata"]}
+            for e in always_hits
         ]
+        results.extend(
+            {"text": e["text"], "score": round(s, 4), "metadata": e["metadata"]}
+            for s, e in scored
+        )
+        # always_load 条目永不因 top_k 被挤掉；相关命中仍受 top_k 约束
+        return results[: max(top_k, len(always_hits))]
 
     async def dispose(self) -> None:
         """文件句柄按需开关，无持久资源需要清理。"""

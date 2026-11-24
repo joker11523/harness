@@ -81,6 +81,7 @@ class MemoryPlugin:
             return
         if not hits:
             return
+        hits = self._order_hits(hits)   # C2：always_load > gotcha/rationale > 按 score
         lines = [f"## 相关{self._label}（自动召回，仅供参考）"]
         # C1 体积预算：按预算截断（hits 已按相关度排序，保高相关），
         # 超限告警 + 显式说明，绝不静默丢弃
@@ -122,6 +123,14 @@ class MemoryPlugin:
         except Exception:
             logger.exception("记忆沉淀失败（不影响本轮结果）")
 
+    async def add_rule(self, text: str) -> None:
+        """C2：沉淀一条"永不落下"的规则（kind=gotcha, always_load=True）。
+
+        对齐 Claude Code 的 "never move a never-do-X rule into lazy loading"：
+        这类条目每次召回无条件置顶，不依赖相似度命中。
+        """
+        await self._backend.remember(text, {"kind": "gotcha", "always_load": True})
+
     # ------------------------------------------------------------------
     # memory_search 工具
     # ------------------------------------------------------------------
@@ -138,6 +147,26 @@ class MemoryPlugin:
         top_k = max(1, min(top_k, 50))
         hits = await self._backend.recall(query, top_k=top_k)
         return {"query": query, "hits": hits, "count": len(hits)}
+
+    @staticmethod
+    def _order_hits(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """C2 排序：不可推导的隐性知识优先。
+
+        always_load（安全规则）> gotcha/rationale（不可从代码推导）> 其他（fact/
+        turn 类可推导或可重得，靠相关性竞争）。
+        无论后端是否已做同样排序，这里统一兑底（memory_core 等远端后端
+        不感知 always_load）。
+        """
+        def rank(hit: dict[str, Any]):
+            metadata = hit.get("metadata") or {}
+            score = float(hit.get("score") or 0.0)
+            if metadata.get("always_load"):
+                return (0, 0.0)
+            if metadata.get("kind") in ("gotcha", "rationale"):
+                return (1, -score)
+            return (2, -score)
+
+        return sorted(hits, key=rank)
 
     def _memory_search_tool(self) -> ToolSpec:
         return ToolSpec(
