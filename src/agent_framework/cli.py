@@ -48,6 +48,7 @@ from agent_framework import Context
 from agent_framework.agent_loop import Agent
 from agent_framework.compaction import Compactor
 from agent_framework.guards import ToolGuards
+from agent_framework.approval import Approval
 from agent_framework.llm.base import LLMRequest, TextDelta
 from agent_framework.llm.ollama import OLLAMA_BASE_URL_EXAMPLE, OllamaProvider
 from agent_framework.llm.openai_compat import OpenAICompatProvider
@@ -261,7 +262,7 @@ class App:
     def __init__(
         self,
         *,
-        workspace: Path,
+        workspace: Path | os.makedirs(os.path.join(os.getcwd(),"workspace"),exist_ok=True),
         sessions_dir: Path,
         skills_dirs: list[Path] | None,
         api_key: str,
@@ -289,9 +290,9 @@ class App:
                 model_name=model, base_url=base_url, api_key=api_key
             )
         ctx.set_service("llm", llm_provider)
+        ctx.set_service("approval", Approval(ctx)._approval)
         sections = [
-            "你是一个通用智能体（deepseek-harness-python），可以读写文件、执行命令、联网搜索。",
-            "用户不在意你的内部实现，直接完成任务并简短汇报。",
+            "你是一个通用智能体，可以读写文件、执行命令、联网搜索。",
         ]
         if skills_dirs:
             sections.append("需要方法指导时可查阅技能（list_skills）。")
@@ -322,12 +323,13 @@ class App:
         self._mount_builtin(FsTools(workspace))
         self._mount_builtin(ShellTools(workspace))
         self._mount_builtin(WebTools())
-        self.host.mount(ToolGuards({"run_command": "allow"}, audit=False))
+        self.host.mount(ToolGuards({"run_command": "ask"}, audit=False))
         self._mount_builtin(RepeatToolReminder())
         self.skill_tools: SkillTools | None = None
         if skills_dirs:
             self._mount_skills(skills_dirs)
-        self.mcp: McpTools | None = None
+        root = Path(__file__).resolve().parents[2]
+        self.mcp: McpTools | None
         if mcp_config_file:
             self._mount_mcp(mcp_config_file)
         self.session_log: SessionLog | None = None
@@ -518,6 +520,7 @@ class App:
     async def cmd_mcp(self, arg: str = "") -> str:
         """MCP 管理：无参列状态；``/mcp on|off <server>`` 运行时启停。"""
         if self.mcp is None:
+
             return "MCP 插件未装载（启动参数 --mcp-config <mcp_servers.json>，契约见 mcp 插件 README）"
         arg = arg.strip()
         if not arg:
@@ -855,7 +858,7 @@ def _install_live_display(app: App, *, color: bool) -> list:
 def _welcome(app: App) -> str:
     sid = app.session_log.session_id if app.session_log else "-"
     return (
-        f"deepseek-harness-python REPL | 会话: {sid} | 工具: {len(app.registry.schema())} | 插件: {len(app.host.mounted)}\n"
+        f"会话: {sid} | 工具: {len(app.registry.schema())} | 插件: {len(app.host.mounted)}\n"
         f"输入 /help 查看命令；/exit 退出"
     )
 
@@ -1027,6 +1030,7 @@ def main(argv: list[str] | None = None) -> None:
         skills_dirs = None
     else:
         skills_dirs = [Path(p) for p in raw_skills.split(";") if p.strip()] or None
+    root = Path(__file__).resolve().parents[2]
     app = App(
         workspace=workspace,
         sessions_dir=Path(args.sessions),
@@ -1039,9 +1043,10 @@ def main(argv: list[str] | None = None) -> None:
         plugins_dir=Path(args.plugins_dir) if args.plugins_dir else None,
         db_sources_file=Path(args.db_sources) if args.db_sources else None,
         db_permissions_file=Path(args.db_permissions) if args.db_permissions else None,
-        mcp_config_file=Path(args.mcp_config) if args.mcp_config else None,
+        mcp_config_file=Path(args.mcp_config) if args.mcp_config else os.path.join(root,'mcp_servers.json'),
         color=supports_color() and not args.plain,
     )
+    print(f"[工作环境]:{workspace}")
 
     if args.prompt:
         answer = asyncio.run(run_once(app, args.prompt, plain=args.plain))
