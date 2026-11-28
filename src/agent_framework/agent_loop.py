@@ -24,6 +24,7 @@ from agent_framework.events import (
     TurnStart,
     UserMessage,
 )
+from agent_framework.claim_integrity import unverified_claims
 from agent_framework.llm.base import LLMRequest, ToolCallChunk
 from agent_framework.session_log import SessionLog
 from agent_framework.tools import ToolRegistry, ToolResult
@@ -66,14 +67,21 @@ class Agent:
 
         final_text = ""
         nudges_left = 2  # 空答复最多补救两次：第一次提醒，第二次禁工具强制文本
+        claim_check_done = False  # 声明-实际一致性只校验一次（首个收尾文本）
+        written_paths: list[str] = []  # 本 turn 成功写入的文件（声明比对用）
         try:
             for step_no in range(1, self._max_steps + 1):
                 step_id = f"{turn_id}-s{step_no}"
                 log.append(StepStart(session_id=sid, step_id=step_id))
 
-                text, had_tools = await self._run_step(force_text_only=(nudges_left == 0))
+                text, had_tools, wrote = await self._run_step(
+                    force_text_only=(nudges_left == 0)
+                )
                 if text:
                     final_text = text
+                for p in wrote:
+                    if p not in written_paths:
+                        written_paths.append(p)
 
                 log.append(StepEnd(session_id=sid, step_id=step_id))
                 if had_tools:
@@ -106,6 +114,32 @@ class Agent:
                     )
                     nudges_left -= 1
                     continue
+
+                # 声明-实际一致性（首个非空收尾文本时校验一次）：答复声称
+                # "已写入 X"但本会话从未成功写入 X → 给一次更正机会。
+                # 只在收尾（纯文本回合）触发，避免打扰中间叙述。
+                if text.strip() and not claim_check_done:
+                    claim_check_done = True
+                    unverified = unverified_claims(text, written_paths)
+                    if unverified:
+                        pretty = ", ".join(f"`{p}`" for p in unverified)
+                        log.append(
+                            UserMessage(
+                                session_id=sid,
+                                content=(
+                                    "<system-reminder>\n"
+                                    "一致性检查：你在答复中声称已写入 "
+                                    f"{pretty}，但本会话的工具记录中没有对应的"
+                                    "成功写入操作。请二选一：1) 若文件确实需要"
+                                    "写入而尚未写入，现在补上写入操作再重新作答；"
+                                    "2) 若确实未写入（或写入失败），请更正答复，"
+                                    "如实说明未写入及原因，不要声称未发生的操作。"
+                                    "\n</system-reminder>"
+                                ),
+                                source="claim-verifier",
+                            )
+                        )
+                        continue
                 break
             else:
                 raise RuntimeError(
@@ -214,7 +248,14 @@ class Agent:
     # 内部：一个 step
     # ------------------------------------------------------------------
 
-    async def _run_step(self, force_text_only: bool = False) -> tuple[str, bool]:
+    async def _run_step(
+        self, force_text_only: bool = False
+    ) -> tuple[str, bool, list[str]]:
+        """跑一个 step。
+
+        返回 (文本, 是否有工具调用, 本 step 成功写入的路径列表)。
+        第三个返回值供收尾声明比对（claim integrity）用。
+        """
         log = self._session_log
         provider = self._ctx.get_service("llm")
         registry: ToolRegistry = self._ctx.get_service("tools")
@@ -244,12 +285,18 @@ class Agent:
         if text:
             log.append(AssistantMessage(session_id=log.session_id, content=text))
 
+        wrote: list[str] = []
         for call in calls:
-            await self._handle_tool_call(call, registry)
+            w = await self._handle_tool_call(call, registry)
+            if w:
+                wrote.append(w)
 
-        return text, bool(calls)
+        return text, bool(calls), wrote
 
-    async def _handle_tool_call(self, call: ToolCallChunk, registry: ToolRegistry) -> None:
+    async def _handle_tool_call(
+        self, call: ToolCallChunk, registry: ToolRegistry
+    ) -> str | None:
+        """执行一次工具调用。成功写入文件时返回归一化路径（供声明比对）。"""
         log = self._session_log
         sid = log.session_id
 
@@ -379,3 +426,14 @@ class Agent:
                 log.append(
                     UserMessage(session_id=sid, content=wrapped, source=str(source))
                 )
+
+        # 声明比对素材：成功的文件写入返回归一化路径（仅 write/edit 类工具）
+        if (
+            not is_error
+            and call.name in ("write_file", "edit_file")
+            and isinstance(args.get("path"), str)
+        ):
+            from agent_framework.claim_integrity import _norm
+
+            return _norm(args["path"])
+        return None

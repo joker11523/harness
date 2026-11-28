@@ -53,6 +53,7 @@ from agent_framework.llm.base import LLMRequest, TextDelta
 from agent_framework.llm.ollama import OLLAMA_BASE_URL_EXAMPLE, OllamaProvider
 from agent_framework.llm.openai_compat import OpenAICompatProvider
 from agent_framework.log import logger
+from agent_framework.plugins.budget_reminder import BudgetReminder
 from agent_framework.plugins.db_tools import DbTools
 from agent_framework.plugins.fs_tools import FsTools
 from agent_framework.plugins.host import PluginHost
@@ -330,6 +331,9 @@ class App:
         self._mount_builtin(WebTools())
         self.host.mount(ToolGuards({"run_command": "allow"}, audit=False))
         self._mount_builtin(RepeatToolReminder())
+        # 探索预算提醒：线索不足时模型会无休止试探直至超时（实测 20+ 次调用），
+        # 按调用数/连败数注入收束提醒（只提醒不否决，阈值依据评测 p90=10）。
+        self._mount_builtin(BudgetReminder())
         self.skill_tools: SkillTools | None = None
         if skills_dirs:
             self._mount_skills(skills_dirs)

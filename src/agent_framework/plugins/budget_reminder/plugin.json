@@ -1,0 +1,10 @@
+{
+  "name": "budget_reminder",
+  "version": "0.1.0",
+  "description": "探索预算提醒插件：按 turn 内工具调用次数与连败次数注入收束提醒（只提醒不否决），防无休止试探直至超时",
+  "entry": "plugin.py",
+  "enabled": true,
+  "author": "harness",
+  "tools": [],
+  "assets": []
+}
