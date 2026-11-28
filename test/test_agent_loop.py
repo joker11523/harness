@@ -215,15 +215,53 @@ def test_empty_final_text_triggers_one_nudge(env):
     }
 
 
-def test_empty_final_text_nudged_only_once(env):
-    """连续空答复：只补救一次，然后正常结束（不无限循环）。"""
-    pages = [[Finish(reason="stop")], [Finish(reason="stop")]]
-    agent, llm = env.build(pages)
+def test_empty_final_text_nudge_ladder(env):
+    """连续空答复：两阶梯补救——①提醒（带 tools）→ ②提醒+禁工具（不带 tools）。"""
+    # 注册一个工具，验证第 1 次 nudge 仍带 tools、第 2 次不带
+    async def echo(args):
+        return "ok"
+
+    env.registry.register(ToolSpec(name="echo", description="回显"), echo)
+    pages = [
+        [Finish(reason="stop")],                                  # 空文本收尾
+        [Finish(reason="stop")],                                  # 第 1 次补救后仍空
+        [Finish(reason="stop")],                                  # 第 2 次补救后仍空
+    ]
+    agent, llm = env.build(pages, max_steps=10)
 
     out = run(agent.run_turn("任务"))
 
-    assert out == ""
-    assert len(llm.requests) == 2
+    assert len(llm.requests) == 3
+    assert llm.requests[0].tools is not None       # 正常回合带工具
+    assert llm.requests[1].tools is not None       # 第 1 次补救仍带工具
+    assert llm.requests[2].tools is None           # 第 2 次补救禁用工具
+    # 两次补救后仍空 → 占位文本（失败可见，不再是空串）
+    assert out == "[本轮未产出最终答复：模型在收尾阶段连续返回空文本]"
+
+
+def test_empty_final_text_recovers_on_second_nudge(env):
+    """第 2 次补救（禁工具）时模型给出答复：拿到非空文本正常结束。"""
+    async def echo(args):
+        return "ok"
+
+    env.registry.register(ToolSpec(name="echo", description="回显"), echo)
+    pages = [
+        [Finish(reason="stop")],
+        [Finish(reason="stop")],
+        [TextDelta(text="最终答复：修复完成，共 2 处。"), Finish(reason="stop")],
+    ]
+    agent, llm = env.build(pages, max_steps=10)
+
+    out = run(agent.run_turn("任务"))
+
+    assert out == "最终答复：修复完成，共 2 处。"
+    assert llm.requests[2].tools is None
+    nudges = [
+        e for e in env.log.events()
+        if e.type == "user/message" and e.source == "empty-answer-nudge"
+    ]
+    assert len(nudges) == 2
+    assert "不要调用任何工具" in nudges[1].content
 
 
 # ---------------------------------------------------------------------------

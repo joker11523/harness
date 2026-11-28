@@ -65,13 +65,13 @@ class Agent:
         await self._ctx.emit("turn/started", {"turn_id": turn_id, "user_input": user_input})
 
         final_text = ""
-        nudged = False  # 空答复只补救一次，防死循环
+        nudges_left = 2  # 空答复最多补救两次：第一次提醒，第二次禁工具强制文本
         try:
             for step_no in range(1, self._max_steps + 1):
                 step_id = f"{turn_id}-s{step_no}"
                 log.append(StepStart(session_id=sid, step_id=step_id))
 
-                text, had_tools = await self._run_step()
+                text, had_tools = await self._run_step(force_text_only=(nudges_left == 0))
                 if text:
                     final_text = text
 
@@ -81,14 +81,21 @@ class Agent:
 
                 # 空答复保护：任务通常要求"最终答复给出结论"。模型有时在工具
                 # 已完成工作后返回空/纯空白文本直接结束，导致 answer 为空——
-                # 评测直接判负。首次遇到时注入一次收尾提醒，让它补齐结论。
-                if not text.strip() and not nudged:
-                    nudged = True
+                # 评测直接判负。补救两阶梯：①提醒收尾；②提醒并禁用工具，
+                # 强制模型只能输出文本。两轮都空则以占位文本收场（失败可见）。
+                if not text.strip() and nudges_left > 0:
+                    first = nudges_left == 2
                     log.append(
                         UserMessage(
                             session_id=sid,
                             content=(
                                 "<system-reminder>\n"
+                                "你上一条回复为空，但任务要求最终答复给出结论。"
+                                "请直接输出面向用户的最终答复；若结果已写入文件，"
+                                "也在答复中复述关键结论。不要调用任何工具。\n"
+                                "</system-reminder>"
+                                if not first
+                                else "<system-reminder>\n"
                                 "你上一条回复为空，但任务要求最终答复给出结论。"
                                 "请直接输出面向用户的最终答复；若结果已写入文件，"
                                 "也在答复中复述关键结论。\n"
@@ -97,6 +104,7 @@ class Agent:
                             source="empty-answer-nudge",
                         )
                     )
+                    nudges_left -= 1
                     continue
                 break
             else:
@@ -110,6 +118,10 @@ class Agent:
                 {"turn_id": turn_id, "user_input": user_input, "final_text": final_text},
             )
 
+        if not final_text.strip():
+            # 两次补救后仍为空：返回明确占位文本。空答复对下游（评测/调用方）
+            # 是不可区分的"哑失败"，占位文本让失败原因可见、可审计。
+            final_text = "[本轮未产出最终答复：模型在收尾阶段连续返回空文本]"
         return final_text
 
     # ------------------------------------------------------------------
@@ -202,7 +214,7 @@ class Agent:
     # 内部：一个 step
     # ------------------------------------------------------------------
 
-    async def _run_step(self) -> tuple[str, bool]:
+    async def _run_step(self, force_text_only: bool = False) -> tuple[str, bool]:
         log = self._session_log
         provider = self._ctx.get_service("llm")
         registry: ToolRegistry = self._ctx.get_service("tools")
@@ -214,7 +226,9 @@ class Agent:
         request = LLMRequest(
             model=model,
             messages=self.project_messages(),
-            tools=registry.schema() or None,
+            # force_text_only：空答复第二级补救——不带 tools 让模型只能出文本，
+            # 避免它继续调工具消耗预算而不给收尾答复。
+            tools=None if force_text_only else (registry.schema() or None),
         )
 
         text_parts: list[str] = []
