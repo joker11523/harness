@@ -69,13 +69,14 @@ class Agent:
         nudges_left = 2  # 空答复最多补救两次：第一次提醒，第二次禁工具强制文本
         claim_check_done = False  # 声明-实际一致性只校验一次（首个收尾文本）
         written_paths: list[str] = []  # 本 turn 成功写入的文件（声明比对用）
+        force_wrap_pending = False  # 预算耗尽：下一 step 禁工具强制收尾
         try:
             for step_no in range(1, self._max_steps + 1):
                 step_id = f"{turn_id}-s{step_no}"
                 log.append(StepStart(session_id=sid, step_id=step_id))
 
-                text, had_tools, wrote = await self._run_step(
-                    force_text_only=(nudges_left == 0)
+                text, had_tools, wrote, force_wrap = await self._run_step(
+                    force_text_only=(nudges_left == 0) or force_wrap_pending
                 )
                 if text:
                     final_text = text
@@ -84,6 +85,25 @@ class Agent:
                         written_paths.append(p)
 
                 log.append(StepEnd(session_id=sid, step_id=step_id))
+
+                # 预算耗尽（budget_reminder 回报 force_wrap）：注入强制收尾提醒，
+                # 下一个 step 禁用工具。提醒后若模型给出非空文本即正常结束。
+                if force_wrap and not force_wrap_pending:
+                    force_wrap_pending = True
+                    log.append(
+                        UserMessage(
+                            session_id=sid,
+                            content=(
+                                "<system-reminder>\n"
+                                "预算检查：本轮工具消耗已达上限，继续调用只会超时。"
+                                "请立即基于已有信息输出最终答复：完成了什么、"
+                                "未能完成什么及原因。不要调用任何工具。\n"
+                                "</system-reminder>"
+                            ),
+                            source="budget-wrap",
+                        )
+                    )
+                    continue
                 if had_tools:
                     continue
 
@@ -250,11 +270,12 @@ class Agent:
 
     async def _run_step(
         self, force_text_only: bool = False
-    ) -> tuple[str, bool, list[str]]:
+    ) -> tuple[str, bool, list[str], bool]:
         """跑一个 step。
 
-        返回 (文本, 是否有工具调用, 本 step 成功写入的路径列表)。
-        第三个返回值供收尾声明比对（claim integrity）用。
+        返回 (文本, 是否有工具调用, 本 step 成功写入的路径列表, 是否请求强制收尾)。
+        第三个返回值供收尾声明比对（claim integrity）用；第四个是
+        budget_reminder 等插件回报的 force_wrap（预算耗尽，建议禁工具收尾）。
         """
         log = self._session_log
         provider = self._ctx.get_service("llm")
@@ -267,8 +288,8 @@ class Agent:
         request = LLMRequest(
             model=model,
             messages=self.project_messages(),
-            # force_text_only：空答复第二级补救——不带 tools 让模型只能出文本，
-            # 避免它继续调工具消耗预算而不给收尾答复。
+            # force_text_only：不带 tools 让模型只能出文本（空答复第二级
+            # 补救 / 预算耗尽强制收尾共用）。
             tools=None if force_text_only else (registry.schema() or None),
         )
 
@@ -287,16 +308,21 @@ class Agent:
 
         wrote: list[str] = []
         for call in calls:
-            w = await self._handle_tool_call(call, registry)
+            w, force_wrap = await self._handle_tool_call(call, registry)
+            if force_wrap:
+                return text, bool(calls), wrote, True
             if w:
                 wrote.append(w)
 
-        return text, bool(calls), wrote
+        return text, bool(calls), wrote, False
 
     async def _handle_tool_call(
         self, call: ToolCallChunk, registry: ToolRegistry
-    ) -> str | None:
-        """执行一次工具调用。成功写入文件时返回归一化路径（供声明比对）。"""
+    ) -> tuple[str | None, bool]:
+        """执行一次工具调用。
+
+        返回 (成功写入的归一化路径或 None, 是否请求强制收尾)。
+        """
         log = self._session_log
         sid = log.session_id
 
@@ -346,6 +372,7 @@ class Agent:
             result = await registry.execute_tool(call.name, call.id, decision.get("args", args))
 
         # 守卫：结果后处理（可改写 result / is_error，并通过 additionalContexts 注入附加上下文）
+        # duration 一并带给下游（budget_reminder 按累计时长计量预算）。
         post = await self._ctx.emit_waterfall(
             "tools/post-execute",
             {
@@ -354,9 +381,11 @@ class Agent:
                 "args": args,
                 "result": result.result,
                 "is_error": result.is_error,
+                "duration": time.perf_counter() - started_at,
             },
         )
         extra_contexts: list = []
+        force_wrap = False
         if isinstance(post, dict):
             result = ToolResult(
                 call_id=call.id,
@@ -365,6 +394,7 @@ class Agent:
                 is_error=bool(post.get("is_error", result.is_error)),
             )
             extra_contexts = post.get("additionalContexts") or []
+            force_wrap = bool(post.get("force_wrap"))
 
         # 结果先做一次"可 JSON 快照"校验：任何非 JSON 可表示的结果都规范化为
         # is_error 文本，保证落盘事件与后续请求编码绝不因工具返回值炸掉（不变式）。
@@ -428,6 +458,7 @@ class Agent:
                 )
 
         # 声明比对素材：成功的文件写入返回归一化路径（仅 write/edit 类工具）
+        wrote_path = None
         if (
             not is_error
             and call.name in ("write_file", "edit_file")
@@ -435,5 +466,5 @@ class Agent:
         ):
             from agent_framework.claim_integrity import _norm
 
-            return _norm(args["path"])
-        return None
+            wrote_path = _norm(args["path"])
+        return wrote_path, force_wrap
