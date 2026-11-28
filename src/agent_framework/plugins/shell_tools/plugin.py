@@ -22,6 +22,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
+import shlex
+import tempfile
 import time
 from pathlib import Path
 from typing import Callable
@@ -32,6 +35,42 @@ from agent_framework.tools import ToolSpec
 
 class ShellError(Exception):
     """shell 工具的业务失败：会转成 is_error 结果，不炸 agent-loop。"""
+
+
+# 内联代码命令：``python -c "..."`` / ``node -e "..."``（可带 ``py`` 别名与路径前缀）。
+# 目的：Windows ``cmd /c`` 遇到换行只执行首行并静默返回 0——多行内联代码必须
+# 先落地成临时脚本再执行，否则会"看起来成功、实际什么都没跑"。
+_INLINE_CODE_RE = re.compile(
+    r'^\s*(?P<interp>(?:[\w.\\/:-]*[\\/])?(?:python[\w.]*|py|node|nodejs))'
+    r'(?P<flag>\s+-[ce])\s+'
+    r'(?P<quote>["\'])(?P<code>.*)(?P=quote)\s*$',
+    re.DOTALL,
+)
+
+# 常见 POSIX 命令 → Windows 等价物（仅用于给出可执行的提示，不做自动改写）。
+_POSIX_HINTS = {
+    "cat": "type <file>",
+    "head": "用 powershell \"Get-Content <file> -TotalCount N\" 或 python -c 读取",
+    "tail": "用 powershell \"Get-Content <file> -Tail N\"",
+    "wc": "用 python -c 统计行数，或 find /c /v \"\" <file>",
+    "grep": "findstr /n <pattern> <file>（或用 grep 工具）",
+    "ls": "dir /b",
+    "rm": "del <file> / rmdir /s /q <dir>",
+    "cp": "copy <src> <dst>",
+    "mv": "move <src> <dst>",
+    "touch": "type nul > <file>",
+    "which": "where <name>",
+    "pwd": "cd",
+    "find": "dir /s /b <pattern>",
+    "sed": "用 python -c 做替换",
+    "awk": "用 python -c",
+}
+
+# 仅在命令**首词**（管道/顺序段的第一个程序名）上判定 POSIX 用法，避免误伤
+# 参数里出现的同名子串。
+_POSIX_FIRST_TOKEN_RE = re.compile(
+    r"(?:^|[\s&|;(])\s*(?P<cmd>" + "|".join(sorted(_POSIX_HINTS)) + r")(?=\s|$)"
+)
 
 
 class ShellTools:
@@ -78,6 +117,16 @@ class ShellTools:
             raise ShellError("timeout 必须是数字") from None
         timeout = min(max(timeout, 0.1), self.max_timeout)
 
+        # 多行内联代码（python -c / node -e）先落地成临时脚本：Windows cmd /c
+        # 遇换行只跑首行且返回 0，不处理就会"静默成功、实际未执行"。
+        original_command = command
+        temp_path: Path | None = None
+        command, temp_path = self._materialize_inline_code(command)
+
+        # POSIX 命令在 Windows cmd 下不可用：给出明确的可执行替代提示，
+        # 让模型能立刻改正，而不是拿到一句"不是内部或外部命令"反复试探。
+        hint = self._posix_hint(command)
+
         # 审计：每次执行命令都留痕（守卫管线接上前，先靠这条防线）
         logger.warning("[shell] exec: {!r} (cwd={}, timeout={:.0f}s)", command, self.root, timeout)
 
@@ -90,21 +139,49 @@ class ShellTools:
         if os.name != "nt":
             # POSIX：新开进程组，超时可整组击杀。
             spawn_kwargs["start_new_session"] = True
-        proc = await asyncio.create_subprocess_shell(command, **spawn_kwargs)
         try:
-            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        except asyncio.TimeoutError:
-            await self._kill_tree(proc)     # 杀整棵进程树，避免子进程成孤儿
-            raise ShellError(
-                f"command timed out after {timeout:.0f}s (killed): {command}"
-            ) from None
+            proc = await asyncio.create_subprocess_shell(command, **spawn_kwargs)
+            try:
+                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            except asyncio.TimeoutError:
+                await self._kill_tree(proc)     # 杀整棵进程树，避免子进程成孤儿
+                raise ShellError(
+                    f"command timed out after {timeout:.0f}s (killed): {original_command}"
+                ) from None
+        finally:
+            if temp_path is not None:
+                try:
+                    temp_path.unlink()
+                except OSError:
+                    pass
 
         duration_ms = int((time.monotonic() - start) * 1000)
         stdout, stdout_truncated = self._truncate(self._decode(stdout_b))
         stderr, stderr_truncated = self._truncate(self._decode(stderr_b))
 
+        # 多行命令（未能归一化、原样交给 cmd）若成功且**完全没输出**，
+        # 几乎必然是 cmd 吞掉了后续行：明确标记，避免模型把"空输出 + exit 0"
+        # 误判为执行成功而陷入反复试探。
+        if (
+            command == original_command
+            and "\n" in original_command.strip()
+            and proc.returncode == 0
+            and not stdout.strip()
+            and not stderr.strip()
+        ):
+            stderr = (
+                "[shell] 多行命令在 Windows cmd 下只执行了首行且无输出，"
+                "请改成单行命令（用 ; 或 & 连接），或把代码写入 .py 文件后执行。"
+            )
+            stderr_truncated = False
+
+        if hint and proc.returncode != 0:
+            stderr = (stderr + "\n" if stderr else "") + hint
+            stderr_truncated = False
+
         return {
-            "command": command,
+            "command": original_command,
+            "executed": command if command != original_command else None,
             "exit_code": proc.returncode,
             "stdout": stdout,
             "stderr": stderr,
@@ -112,6 +189,58 @@ class ShellTools:
             "stderr_truncated": stderr_truncated,
             "duration_ms": duration_ms,
         }
+
+    # ------------------------------------------------------------------
+    # 命令归一化
+    # ------------------------------------------------------------------
+
+    def _materialize_inline_code(self, command: str) -> tuple[str, Path | None]:
+        """把 ``python -c "多行代码"`` / ``node -e "..."`` 改写为执行临时脚本文件。
+
+        单行内联代码保持原样（cmd 下工作正常，无需改动语义）；仅多行时才落地，
+        且仅在整条命令就是一条内联代码调用时（复杂组合交由模型自行拆分）。
+        返回 (实际执行的命令, 需清理的临时文件或 None)。
+        """
+        m = _INLINE_CODE_RE.match(command)
+        if not m:
+            return command, None
+        code = m.group("code")
+        if "\n" not in code.strip():
+            return command, None
+
+        interp = m.group("interp")
+        is_node = "node" in Path(interp).name.lower()
+        suffix = ".js" if is_node else ".py"
+        try:
+            fd, raw = tempfile.mkstemp(prefix=".shell_inline_", suffix=suffix, dir=str(self.root))
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(code)
+            temp_path = Path(raw)
+        except OSError as exc:
+            logger.warning("[shell] 无法落地内联脚本，回退原命令: %s", exc)
+            return command, None
+
+        # 用解释器直接跑脚本文件（带引号路径），避免 cmd 再多一层解析。
+        return f'{interp} "{temp_path}"', temp_path
+
+    @staticmethod
+    def _posix_hint(command: str) -> str | None:
+        """命令在 Windows 下用到 POSIX 程序时，返回可执行的替代提示。"""
+        if os.name != "nt":
+            return None
+        names = []
+        for m in _POSIX_FIRST_TOKEN_RE.finditer(command):
+            name = m.group("cmd")
+            if name not in names:
+                names.append(name)
+        if not names:
+            return None
+        parts = [f"`{n}` → {_POSIX_HINTS[n]}" for n in names]
+        return (
+            "[shell] 当前是 Windows cmd，不存在 POSIX 命令。请改用："
+            + "；".join(parts)
+            + "。也可改用 read_file/list_dir/grep 等专用工具。"
+        )
 
     # ------------------------------------------------------------------
     # 辅助
@@ -170,8 +299,13 @@ class ShellTools:
         return ToolSpec(
             name="run_command",
             description=(
-                "在 workspace 目录执行 shell 命令（Windows 下为 cmd），"
+                "在 workspace 目录执行 shell 命令（Windows 下为 cmd，不是 bash），"
                 "返回 stdout/stderr/exit_code/耗时。"
+                "平台约定：① 这是 cmd，没有 cat/head/wc/grep/ls/find 等 POSIX 命令——"
+                "用 type、dir /b、findstr，或用 read_file/list_dir/grep 工具；"
+                "② 多行命令会被 cmd 截断，请写成单行（用 && 或 & 连接），"
+                "需要多行脚本时用 write_file 写成 .py 再执行；"
+                "③ python -c/node -e 的多行代码会被自动落成临时脚本执行。"
                 "输出超过 2 万字符截断；超时（默认 30 秒，上限 120 秒）会终止命令并报错。"
                 "退出码非零不代表执行失败——请结合 stderr 自行判断。"
                 "IMPORTANT: 优先使用专用工具（read_file/write_file/edit_file/list_dir/grep 等）"

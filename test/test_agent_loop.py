@@ -195,6 +195,37 @@ def test_max_steps_guard(env):
     assert env.log.events()[-1].type == "turn/end"   # finally 保证了收尾
 
 
+def test_empty_final_text_triggers_one_nudge(env):
+    """收尾回合为空文本：注入一次提醒拿回最终答复（否则 answer 为空直接判负）。"""
+    pages = [
+        [Finish(reason="stop")],                                  # 空文本收尾
+        [TextDelta(text="最终答复：共 4 个文件。"), Finish(reason="stop")],
+    ]
+    agent, llm = env.build(pages)
+
+    out = run(agent.run_turn("任务"))
+
+    assert out == "最终答复：共 4 个文件。"
+    assert len(llm.requests) == 2
+    # 第二次请求里应带着提醒（user/message source=empty-answer-nudge）
+    roles = [m["role"] for m in llm.requests[1].messages]
+    assert roles.count("user") == 2
+    assert "empty-answer-nudge" in {
+        e.source for e in env.log.events() if e.type == "user/message"
+    }
+
+
+def test_empty_final_text_nudged_only_once(env):
+    """连续空答复：只补救一次，然后正常结束（不无限循环）。"""
+    pages = [[Finish(reason="stop")], [Finish(reason="stop")]]
+    agent, llm = env.build(pages)
+
+    out = run(agent.run_turn("任务"))
+
+    assert out == ""
+    assert len(llm.requests) == 2
+
+
 # ---------------------------------------------------------------------------
 # 投影 / 重放一致性 / 系统提示
 # ---------------------------------------------------------------------------

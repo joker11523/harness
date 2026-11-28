@@ -65,6 +65,7 @@ class Agent:
         await self._ctx.emit("turn/started", {"turn_id": turn_id, "user_input": user_input})
 
         final_text = ""
+        nudged = False  # 空答复只补救一次，防死循环
         try:
             for step_no in range(1, self._max_steps + 1):
                 step_id = f"{turn_id}-s{step_no}"
@@ -75,8 +76,29 @@ class Agent:
                     final_text = text
 
                 log.append(StepEnd(session_id=sid, step_id=step_id))
-                if not had_tools:
-                    break
+                if had_tools:
+                    continue
+
+                # 空答复保护：任务通常要求"最终答复给出结论"。模型有时在工具
+                # 已完成工作后返回空/纯空白文本直接结束，导致 answer 为空——
+                # 评测直接判负。首次遇到时注入一次收尾提醒，让它补齐结论。
+                if not text.strip() and not nudged:
+                    nudged = True
+                    log.append(
+                        UserMessage(
+                            session_id=sid,
+                            content=(
+                                "<system-reminder>\n"
+                                "你上一条回复为空，但任务要求最终答复给出结论。"
+                                "请直接输出面向用户的最终答复；若结果已写入文件，"
+                                "也在答复中复述关键结论。\n"
+                                "</system-reminder>"
+                            ),
+                            source="empty-answer-nudge",
+                        )
+                    )
+                    continue
+                break
             else:
                 raise RuntimeError(
                     f"超过最大步数 {self._max_steps}，疑似模型陷入工具调用循环"

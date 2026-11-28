@@ -112,3 +112,55 @@ def test_dispose_removes_tool(ws):
     result = call(ws, command="echo hi")
     assert result.is_error is True
     assert "unknown tool" in str(result.result)
+
+
+def test_multiline_inline_python_is_materialized(ws):
+    """多行 python -c 在 cmd 下会静默只跑首行：应落成临时脚本真正执行。
+
+    回归：评测中 22 次多行 python -c 全部"exit 0 + 空输出"，任务因此失败。
+    """
+    script = "\nimport pathlib\npathlib.Path('ran.txt').write_text('ok', encoding='utf-8')\nprint('done')\n"
+    result = call(ws, command=f'python -c "{script}"', timeout=60)
+
+    assert result.is_error is False
+    assert result.result["exit_code"] == 0
+    assert "done" in result.result["stdout"]
+    assert (ws.root / "ran.txt").read_text(encoding="utf-8") == "ok"
+    # 临时脚本执行完毕后清理
+    assert not list(ws.root.glob(".shell_inline_*"))
+
+
+def test_multiline_inline_python_with_quotes(ws):
+    """脚本里带单/双引号也能正确落地。"""
+    script = "\nimport pathlib\npathlib.Path('q.txt').write_text(\"a'b\", encoding='utf-8')\n"
+    result = call(ws, command=f'python -c "{script}"', timeout=60)
+    assert result.result["exit_code"] == 0
+    assert (ws.root / "q.txt").read_text(encoding="utf-8") == "a'b"
+
+
+def test_singleline_inline_python_unchanged(ws):
+    """单行 python -c 保持原样（cmd 下本就正常）。"""
+    result = call(ws, command='python -c "print(\'single\')"', timeout=60)
+    assert "single" in result.result["stdout"]
+    assert result.result["executed"] is None
+
+
+def test_raw_multiline_command_is_flagged(ws):
+    """未归一化的多行命令若空输出退出 0，应给出明确提示而不是装作成功。"""
+    # 首行 rem 无输出；cmd 只跑首行 → exit 0 且完全无输出，正是静默失败特征。
+    result = call(ws, command="rem setup\necho should-run", timeout=10)
+    assert result.result["exit_code"] == 0
+    assert "多行命令" in result.result["stderr"]
+
+
+def test_posix_command_gets_actionable_hint(ws):
+    """Windows 下用 POSIX 命令：报错里要给出可执行替代。"""
+    result = call(ws, command="cat nonexistent.txt", timeout=10)
+    assert result.result["exit_code"] != 0
+    assert "type" in result.result["stderr"]
+
+
+def test_posix_hint_not_injected_on_success(ws):
+    result = call(ws, command="dir /b", timeout=10)
+    assert result.result["exit_code"] == 0
+    assert "POSIX" not in result.result["stderr"]
