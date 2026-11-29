@@ -178,6 +178,29 @@ class Agent:
             final_text = "[本轮未产出最终答复：模型在收尾阶段连续返回空文本]"
         return final_text
 
+    def recent_assistant_text(self) -> str:
+        """回放会话日志，拼出最近一轮 assistant 文本（异常兜底用）。
+
+        目标：turn 被异常中断时，把"中断前模型已经产出的内容"取回来，
+        避免整轮工作因一次流抖动/HTTP 400 全部丢失。
+        """
+        texts: list[str] = []
+        try:
+            events = self._session_log.events()
+            # 从最后一个 turn/start 之后算起
+            start = 0
+            for i, ev in enumerate(events):
+                if getattr(ev, "type", "") == "turn/start":
+                    start = i
+            for ev in events[start:]:
+                if getattr(ev, "type", "") == "assistant/message":
+                    content = getattr(ev, "content", "") or ""
+                    if content.strip():
+                        texts.append(content.strip())
+        except Exception:  # noqa: BLE001
+            return ""
+        return "\n\n".join(texts[-2:])
+
     # ------------------------------------------------------------------
     # 投影：events → OpenAI messages（纯函数，replay 后可复用）
     # ------------------------------------------------------------------

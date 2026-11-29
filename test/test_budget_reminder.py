@@ -111,6 +111,54 @@ def test_normal_task_never_fires():
     assert msgs == []
 
 
+def test_wall_clock_dimension_fires(monkeypatch):
+    """挂钟口径：工具本身很快但 LLM 思考把总时长拖到阈值 → 仍然触发。
+
+    实测依据（2026-11-29 GAIA）：L3 任务 17 次调用、工具时长不足 360s，
+    但 step→tool 间隙（LLM 思考）12~106s/次，挂钟已到 615s 被超时杀掉。
+    """
+    monkeypatch.delenv("EVAL_TASK_TIMEOUT", raising=False)
+    p = BudgetReminder(
+        soft_threshold=998, hard_threshold=999,
+        soft_seconds=9999.0, hard_seconds=99999.0,
+        soft_wall_seconds=0.05, hard_wall_seconds=0.10,
+    )
+    msgs = []
+    import asyncio
+    import time as _t
+
+    async def turn_start():
+        await p._on_turn_started({})
+
+    asyncio.run(turn_start())          # 挂钟起点
+    _t.sleep(0.06)                     # 越过软挂钟阈值
+    msgs.extend(contexts(fire(p, duration=0.01)))
+    assert len(msgs) == 1 and ("收敛" in msgs[0] or "开始收尾" in msgs[0])
+    _t.sleep(0.06)                     # 越过硬挂钟阈值
+    out = fire(p, duration=0.01)
+    assert any("立即停止" in c for c in contexts(out))
+
+
+def test_wall_thresholds_adaptive_from_env(monkeypatch):
+    """EVAL_TASK_TIMEOUT 存在时按 0.5/0.75 自适应（600s → 300/450）。"""
+    monkeypatch.setenv("EVAL_TASK_TIMEOUT", "600")
+    p = BudgetReminder()
+    assert p.soft_wall_seconds == 300.0
+    assert p.hard_wall_seconds == 450.0
+
+    monkeypatch.setenv("EVAL_TASK_TIMEOUT", "120")
+    p2 = BudgetReminder()
+    assert p2.soft_wall_seconds == 60.0
+    assert p2.hard_wall_seconds == 90.0
+
+
+def test_wall_thresholds_fallback_without_env(monkeypatch):
+    monkeypatch.delenv("EVAL_TASK_TIMEOUT", raising=False)
+    p = BudgetReminder()
+    assert p.soft_wall_seconds == 300.0   # 600*0.5
+    assert p.hard_wall_seconds == 450.0   # 600*0.75
+
+
 def test_invalid_thresholds_rejected():
     import pytest
     with pytest.raises(ValueError):

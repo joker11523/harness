@@ -197,3 +197,41 @@ def test_sandbox_blocks_absolute_outside(ws):
 
     assert result.is_error is True
     assert "access denied" in str(result.result)
+
+# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# 二进制防护（2026-11-29 GAIA：读 JPG 炸上下文）
+# ---------------------------------------------------------------------------
+
+def test_read_binary_by_suffix_rejected(ws):
+    """图片后缀直接拒绝，且给出可执行的替代做法。"""
+    (ws.root / "photo.jpg").write_bytes(bytes([0xFF, 0xD8, 0xFF, 0xE0]) + bytes([0x30]) * 100)
+    result = call(ws, "read_file", path="photo.jpg")
+
+    assert result.is_error is True
+    assert "binary file" in str(result.result)
+    assert "run_command" in str(result.result)
+
+
+def test_read_binary_sniffed_by_nul_bytes(ws):
+    """无已知后缀但文件头含 NUL → 判二进制（防伪装扩展名）。"""
+    (ws.root / "blob.dat").write_bytes(bytes([0x50, 0x4B, 0x03, 0x04]) + bytes([0x00]) * 64)
+    result = call(ws, "read_file", path="blob.dat")
+
+    assert result.is_error is True
+    assert "binary file" in str(result.result)
+
+
+def test_read_pdf_and_xlsx_rejected(ws):
+    for name in ("doc.pdf", "sheet.xlsx", "deck.pptx", "audio.mp3"):
+        (ws.root / name).write_bytes(bytes([0x25, 0x50, 0x44, 0x46]) + bytes([0x00]) * 50)
+        result = call(ws, "read_file", path=name)
+        assert result.is_error is True, name
+
+
+def test_read_text_with_chinese_still_ok(ws):
+    """UTF-8/GBK 中文文本不受影响（不含 NUL 字节）。"""
+    (ws.root / "note.txt").write_text("中文测试：巡检报告 12 条", encoding="utf-8")
+    result = call(ws, "read_file", path="note.txt")
+    assert result.is_error is False
+    assert "巡检报告" in result.result["content"]

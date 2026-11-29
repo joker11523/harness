@@ -39,6 +39,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -815,23 +816,64 @@ class App:
         self.ctx.unload_all()
 
 
+# 模型偶发把工具调用语法当正文输出（如 DeepSeek 的 <｜DSML｜ calls> /
+# <invoke name="..."> 标记），最终答复会变成一段协议碎片。收尾时剥掉
+# 这类块，只保留真正的答复文本。
+_TOOL_MARKUP_BLOCK = re.compile(
+    r"<｜DSML｜ calls>.*?</｜DSML｜ calls>", re.DOTALL
+)
+
+
+def _strip_tool_markup(text: str) -> str:
+    """剥掉答复里误输出的工具调用标记块（2026-11-29 GAIA 实测泄漏）。"""
+    if not text:
+        return text
+    cleaned = _TOOL_MARKUP_BLOCK.sub("", text)
+    return cleaned.strip()
+
+
 async def run_once(app: App, prompt: str, plain: bool) -> str:
-    """headless：一轮问答后返回。"""
+    """headless：一轮问答后返回。
+
+    异常兜底（2026-11-29 GAIA 实测）：LLM 流中断（StreamStallError）、
+    上下文超限（HTTP 400）等异常此前会穿透整个进程，answer 为空、退出码
+    非 0——已经做的大量工作全部丢失。这里捕获并输出**可见的占位答复**：
+    评测/调用方至少知道"本轮异常终止、做到哪一步"，而不是无信息的失败。
+    """
     app.new_session()
     await app.mount_external_plugins()
     assert app.agent is not None
 
-    if plain:
-        return await app.agent.run_turn(prompt)
-
-    disposers = _install_live_display(app, color=app._color)
     try:
-        answer = await app.agent.run_turn(prompt)
-    finally:
-        for disposer in disposers:
-            disposer()
-    print()  # 流结束后换行
-    return answer
+        if plain:
+            answer = await app.agent.run_turn(prompt)
+        else:
+            disposers = _install_live_display(app, color=app._color)
+            try:
+                answer = await app.agent.run_turn(prompt)
+            finally:
+                for disposer in disposers:
+                    disposer()
+            print()  # 流结束后换行
+    except Exception as exc:  # noqa: BLE001 —— 兜底必须宽
+        logger.error("run_turn 异常终止: %s: %s", type(exc).__name__, exc)
+        # 用会话日志回放最近的 assistant 文本（异常前已产出的内容不丢失）。
+        final = ""
+        try:
+            events = app.agent.recent_assistant_text()
+            final = events or ""
+        except Exception:  # noqa: BLE001
+            final = ""
+        head = _strip_tool_markup(final)[:400]
+        detail = f"{type(exc).__name__}: {exc}"
+        if len(detail) > 300:
+            detail = detail[:300] + "…"
+        answer = (
+            "[本轮异常终止] "
+            f"运行中断（{detail}）。"
+            + (f"中断前已产出的内容摘录：{head}" if head else "中断前未产出最终答复文本。")
+        )
+    return _strip_tool_markup(answer)
 
 
 def _install_live_display(app: App, *, color: bool) -> list:

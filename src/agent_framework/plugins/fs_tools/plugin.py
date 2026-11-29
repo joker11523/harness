@@ -25,6 +25,38 @@ from agent_framework.tools import ToolSpec
 _SKIP_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules", ".idea", ".pytest_cache"}
 _MAX_GREP_FILE_BYTES = 1_000_000
 
+# 明确不属于文本的文件类型：read_file 读它们只会把二进制当文本塞进上下文。
+# 实测（agent_eval 2026-11-29 GAIA）：读 205KB 的 JPG 直接产出 26 万 tokens，
+# 超出模型上下文上限，HTTP 400 把整个进程打崩（answer 为空）。
+_BINARY_SUFFIXES = {
+    # 图片
+    ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".ico", ".tif", ".tiff", ".heic",
+    # 音视频
+    ".mp3", ".wav", ".flac", ".m4a", ".ogg", ".aac", ".mp4", ".avi", ".mkv", ".mov", ".webm",
+    # 压缩包 / 二进制容器
+    ".zip", ".gz", ".tar", ".7z", ".rar", ".bz2", ".xz",
+    # 文档二进制格式
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+    # 可执行 / 目标文件
+    ".exe", ".dll", ".so", ".dylib", ".pyc", ".pyd", ".o", ".a", ".bin", ".pdb",
+    # 字体
+    ".ttf", ".otf", ".woff", ".woff2",
+}
+
+_SNIFF_BYTES = 8192
+
+
+def _looks_binary(path: Path) -> bool:
+    """判断是否二进制文件（后缀命中 或 文件头含 NUL 字节）。"""
+    if path.suffix.lower() in _BINARY_SUFFIXES:
+        return True
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(_SNIFF_BYTES)
+    except OSError:
+        return False
+    return b"\x00" in head
+
 
 class FsError(Exception):
     """文件工具的业务失败：会转成 is_error 结果，不炸 agent-loop。"""
@@ -83,6 +115,18 @@ class FsTools:
             raise FsError(f"file not found: {self._rel(path)}")
         if not path.is_file():
             raise FsError(f"not a file: {self._rel(path)}")
+
+        # 二进制防护：把二进制当文本读会把上下文炸到模型上限（实测 205KB
+        # JPG → 26 万 tokens → HTTP 400 → 进程崩溃）。改为明确的业务失败，
+        # 并给出可行的替代做法（模型仍可用命令行或对应解析库处理）。
+        if _looks_binary(path):
+            raise FsError(
+                f"binary file, read_file 只读文本: {self._rel(path)}。"
+                "图片/音频/PDF/表格等请改用相应方式处理，例如："
+                "图片用 python(PIL/OCR)，PDF 用 PyPDF/pdfplumber，"
+                "xlsx 用 python(openpyxl/pandas)，音频用转写工具；"
+                "可先用 run_command 执行解析脚本，再读取其文本输出。"
+            )
 
         offset = int(args.get("offset", 1))
         limit = int(args.get("limit", self.max_read_lines))
@@ -273,7 +317,11 @@ class FsTools:
     def _spec_read() -> ToolSpec:
         return ToolSpec(
             name="read_file",
-            description="读取文本文件内容（带行号）。路径相对 workspace 根。大文件用 offset/limit 分页。",
+            description=(
+                "读取**文本**文件内容（带行号）。路径相对 workspace 根。大文件用 offset/limit 分页。"
+                "仅支持文本；图片/音频/PDF/xlsx/压缩包等二进制文件会被拒绝——"
+                "请改用 run_command 调用相应解析工具（PIL、PyPDF、openpyxl 等）再读其文本输出。"
+            ),
             parameters={
                 "type": "object",
                 "properties": {
