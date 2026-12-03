@@ -5,14 +5,17 @@
 2. 生成 workspace/rag_sources.json / rag_permissions.json（已存在则不覆盖）；
 3. 装载 rag_tools 插件：先让 agent 索引语料，再提问验证带引用回答。
 
-运行前置（PowerShell，项目根目录）::
+环境配置（双层 env 文件，不进系统环境变量）::
 
-    $env:LLM_API_KEY  = "..."            # 对话模型（走本地网关）
-    $env:RAG_PG_PASSWORD = "..."         # pgvector 容器里 postgres 的密码
-    $env:EMBED_BASE_URL  = "http://127.0.0.1:10001/v1"   # 可选，默认本地网关
-    $env:EMBED_MODEL     = "bge-m3"      # 可选
-    $env:EMBED_DIM       = "1024"        # 可选；必须与模型实际输出维度一致
-    $env:EMBED_API_KEY   = "..."         # 可选；网关免鉴权时不设即可
+    核心层  <项目根>/.env            → LLM_API_KEY / LLM_BASE_URL / LLM_MODEL
+              （模板：.env.example，复制后填写）
+    插件层  workspace/plugin_env/rag_tools.env
+              → RAG_PG_PASSWORD / EMBED_API_KEY
+              （模板：plugins/rag_tools/env.example，复制到上述路径后填写；
+               插件 setup 时自动注入、dispose 时自动回收）
+
+运行::
+
     F:\anaconda\envs\deepseek-harness-python\python.exe examples\run_rag_agent.py
 """
 import asyncio
@@ -48,16 +51,12 @@ def seed_corpus() -> int:
 
 
 def seed_config() -> None:
-    """生成知识库定义与权限文件（已存在则跳过，不覆盖用户改动）。"""
+    """生成知识库定义与权限文件（已存在则跳过，不覆盖用户改动）。
+
+    模型/维度等配置项直接改 rag_sources.json（一份真相源）；
+    env 文件只放密钥类凭证（见插件 README 的双层 env 约定）。
+    """
     if not KBS_FILE.is_file():
-        embed = {
-            "backend": "openai",
-            "base_url": os.environ.get("EMBED_BASE_URL", "http://127.0.0.1:10001/v1"),
-            "model": os.environ.get("EMBED_MODEL", "bge-m3"),
-            "dim": int(os.environ.get("EMBED_DIM", "1024")),
-        }
-        if os.environ.get("EMBED_API_KEY"):
-            embed["api_key_env"] = "EMBED_API_KEY"
         KBS_FILE.write_text(json.dumps({
             "kbs": {
                 "self_docs": {
@@ -65,7 +64,9 @@ def seed_config() -> None:
                     "store": {"type": "pgvector", "host": "127.0.0.1", "port": 5432,
                               "database": "postgres", "user": "postgres",
                               "password_env": "RAG_PG_PASSWORD"},
-                    "embedding": embed,
+                    "embedding": {"backend": "openai",
+                                  "base_url": "http://127.0.0.1:10001/v1",
+                                  "model": "bge-m3", "dim": 1024},
                 }
             }
         }, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -80,9 +81,13 @@ def seed_config() -> None:
 
 
 async def main() -> None:
+    # 核心层 env：项目根 .env 只补缺（已存在的环境变量优先）
+    from agent_framework.envfile import apply_env_vars, parse_env_file
+    apply_env_vars(parse_env_file(ROOT / ".env"))
+
     api_key = os.environ.get("LLM_API_KEY")
     if not api_key:
-        print("缺少 key：请先设置环境变量 LLM_API_KEY（对话模型）")
+        print("缺少 LLM_API_KEY：请复制 .env.example 为 .env 并填写（核心层）")
         return
     if not os.environ.get("RAG_PG_PASSWORD"):
         print("缺少 RAG_PG_PASSWORD（pgvector 容器 postgres 密码）")

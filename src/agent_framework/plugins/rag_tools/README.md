@@ -65,8 +65,8 @@
 pip install "agent-framework[pgsql]"    # psycopg2-binary
 ```
 
-- **pgvector 服务端**：`docker run -d --name pgvector -e POSTGRES_PASSWORD=<密码> -v pgvector_data:/var/lib/postgresql/data -p 5432:5432 pgvector/pgvector:pg16`，首次使用需超级用户执行 `CREATE EXTENSION IF NOT EXISTS vector`（插件遇扩展缺失会给出带原因的明确报错）；
-- **embedding 端点**：任何 OpenAI 兼容 `/v1/embeddings` 服务；测试用 MockTransport 假端点，不联网。
+- **pgvector 服务端**：`docker run -d --name pgvector -e POSTGRES_PASSWORD=<密码> -v pgvector_data:/var/lib/postgresql/data -p 5432:5432 pgvector/pgvector:pg16`，首次使用需超级用户执行 `CREATE EXTENSION IF NOT EXISTS vector`（插件遇扩展缺失会给出带原因的明确报错）；密码填进 `workspace/plugin_env/rag_tools.env` 的 `RAG_PG_PASSWORD`；
+- **embedding 端点**：任何 OpenAI 兼容 `/v1/embeddings` 服务；网关需要鉴权时把 key 填进插件 env 的 `EMBED_API_KEY` 并在 rag_sources.json 里写 `"api_key_env": "EMBED_API_KEY"`；测试用 MockTransport 假端点，不联网。
 
 ## 用法
 
