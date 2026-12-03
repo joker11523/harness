@@ -29,6 +29,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from agent_framework.envfile import apply_env_vars, parse_env_file  # noqa: E402
+
 WORKSPACE = ROOT / "workspace"
 CORPUS = WORKSPACE / "corpus" / "self_docs"
 KBS_FILE = WORKSPACE / "rag_sources.json"
@@ -53,10 +55,25 @@ def seed_corpus() -> int:
 def seed_config() -> None:
     """生成知识库定义与权限文件（已存在则跳过，不覆盖用户改动）。
 
-    模型/维度等配置项直接改 rag_sources.json（一份真相源）；
-    env 文件只放密钥类凭证（见插件 README 的双层 env 约定）。
+    embedding 配置从插件层 env（workspace/plugin_env/rag_tools.env）读取
+    可选覆盖项（EMBED_BASE_URL / EMBED_MODEL / EMBED_DIM / EMBED_API_KEY），
+    缺省用本地网关默认值；生成后冻结进 rag_sources.json——后续要改
+    直接改 JSON（一份真相源），env 只管密钥。
     """
+    plug_env: dict[str, str] = {}
+    plug_env_path = WORKSPACE / "plugin_env" / "rag_tools.env"
+    if plug_env_path.is_file():
+        plug_env = parse_env_file(plug_env_path)
+
     if not KBS_FILE.is_file():
+        embedding = {
+            "backend": "openai",
+            "base_url": plug_env.get("EMBED_BASE_URL", "http://127.0.0.1:10001/v1"),
+            "model": plug_env.get("EMBED_MODEL", "bge-m3"),
+            "dim": int(plug_env.get("EMBED_DIM", "1024")),
+        }
+        if plug_env.get("EMBED_API_KEY"):
+            embedding["api_key_env"] = "EMBED_API_KEY"
         KBS_FILE.write_text(json.dumps({
             "kbs": {
                 "self_docs": {
@@ -64,13 +81,11 @@ def seed_config() -> None:
                     "store": {"type": "pgvector", "host": "127.0.0.1", "port": 5432,
                               "database": "postgres", "user": "postgres",
                               "password_env": "RAG_PG_PASSWORD"},
-                    "embedding": {"backend": "openai",
-                                  "base_url": "http://127.0.0.1:10001/v1",
-                                  "model": "bge-m3", "dim": 1024},
+                    "embedding": embedding,
                 }
             }
         }, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(f"已生成 {KBS_FILE}")
+        print(f"已生成 {KBS_FILE}（embedding: {embedding['model']} @ {embedding['base_url']}, dim={embedding['dim']}）")
     if not PERMS_FILE.is_file():
         PERMS_FILE.write_text(json.dumps({
             "version": 1,
@@ -82,16 +97,14 @@ def seed_config() -> None:
 
 async def main() -> None:
     # 核心层 env：项目根 .env 只补缺（已存在的环境变量优先）
-    from agent_framework.envfile import apply_env_vars, parse_env_file
     apply_env_vars(parse_env_file(ROOT / ".env"))
 
     api_key = os.environ.get("LLM_API_KEY")
     if not api_key:
         print("缺少 LLM_API_KEY：请复制 .env.example 为 .env 并填写（核心层）")
         return
-    if not os.environ.get("RAG_PG_PASSWORD"):
-        print("缺少 RAG_PG_PASSWORD（pgvector 容器 postgres 密码）")
-        return
+    # RAG_PG_PASSWORD 由插件层 env（workspace/plugin_env/rag_tools.env）在
+    # 插件装载时自动注入，这里不再预检——密码错误会在调用时以 RagError 明确报出
 
     from agent_framework import Context
     from agent_framework.agent_loop import Agent
