@@ -14,7 +14,17 @@
    rag_status 是自省，不要求权限。
 2. **路径守卫**：rag_index 的 path 解析后必须落在该知识库的语料根内
    （语料根本身已在装载期校验必须位于 workspace 内）——越界即拒。
-3. **凭证不落盘**：PG 密码与 embedding API key 都只存环境变量名。
+3. **凭证不落盘**：PG 密码与 embedding API key 都只存环境变量名；
+   实际值放插件专属 env 文件（见下），不进系统环境变量。
+
+## 插件专属 env 文件（可随插件解挂）
+
+- 默认路径 ``workspace/plugin_env/rag_tools.env``（可选：缺文件即未配置）；
+- 构造参数 ``env_file=...`` 显式指定时文件必须存在（拼错路径立即暴露）；
+- **setup 时注入、dispose 时回收**：只注入 os.environ 里不存在的键
+  （已存在的环境变量优先，文件只补缺），回收只删自己注入的键——
+  插件解挂后核心环境零污染；
+- 模板见本目录 ``env.example``（随插件分发），实际文件已被 .gitignore 排除。
 
 ## 失败分级
 
@@ -38,6 +48,12 @@ import os
 from pathlib import Path
 from typing import Callable
 
+from agent_framework.envfile import (
+    EnvFileError,
+    apply_env_vars,
+    parse_env_file,
+    remove_env_vars,
+)
 from agent_framework.plugins.rag_tools.chunking import chunk_file
 from agent_framework.plugins.rag_tools.config import (
     EmbeddingConfig,
@@ -82,6 +98,7 @@ class RagTools:
         workspace: str | Path = ".",
         embedder: EmbeddingBackend | None = None,
         store=None,
+        env_file: str | Path | None = None,
     ) -> None:
         self.workspace = Path(workspace)
         # 构造期校验（fail loud）：坏配置不装载，绝不静默降级
@@ -107,12 +124,18 @@ class RagTools:
         self._store_override = store
         self._embedders: dict[str, EmbeddingBackend] = {}
         self._stores: dict[str, object] = {}
+        # 插件专属 env 文件：显式传入必须存在（fail loud）；默认路径可选
+        self._env_required = env_file is not None
+        self._env_file = Path(env_file) if env_file else self.workspace / "plugin_env" / f"{self.name}.env"
 
     # ------------------------------------------------------------------
     # 插件入口
     # ------------------------------------------------------------------
 
     def setup(self, ctx) -> Callable[[], None]:
+        # 先注入插件专属 env（缺文件按 required 决定）；已存在的环境变量优先，文件只补缺
+        env_vars = parse_env_file(self._env_file, required=self._env_required)
+        injected_env_keys = apply_env_vars(env_vars)  # 闭包捕获，dispose 只回收自注入键
         registry = ctx.get_service("tools")
         disposers = [
             registry.register(self._spec_search(), self.rag_search),
@@ -121,8 +144,9 @@ class RagTools:
         ]
 
         def dispose() -> None:
-            for disposer in reversed(disposers):  # LIFO
+            for disposer in reversed(disposers):  # LIFO：先撤工具
                 disposer()
+            remove_env_vars(injected_env_keys)  # 再回收本插件注入的 env 键，外部环境零污染
 
         return dispose
 
@@ -427,6 +451,7 @@ def create_plugin(config: dict) -> RagTools:
     - ``workspace``：工作区根（相对路径基准）
     - ``rag_sources_file``：知识库定义（缺省取 workspace/rag_sources.json）
     - ``rag_permissions_file``：权限白名单（缺省取定义文件同目录 rag_permissions.json）
+    - ``rag_env_file``：插件专属 env 文件（缺省取 workspace/plugin_env/rag_tools.env）
     """
     workspace = Path(config.get("workspace", "."))
     kbs_file = config.get("rag_sources_file") or workspace / "rag_sources.json"
@@ -434,6 +459,7 @@ def create_plugin(config: dict) -> RagTools:
         kbs_file=kbs_file,
         permissions_file=config.get("rag_permissions_file"),
         workspace=workspace,
+        env_file=config.get("rag_env_file"),
     )
 
 

@@ -287,6 +287,64 @@ def test_search_clips_long_text(env):
 
 
 # ---------------------------------------------------------------------------
+# 插件专属 env 文件（setup 注入 / dispose 回收）
+# ---------------------------------------------------------------------------
+
+
+def test_setup_injects_env_and_dispose_recovers(env, monkeypatch):
+    monkeypatch.delenv("RAG_TEST_PASSWORD", raising=False)
+    env_dir = env.workspace / "plugin_env"
+    env_dir.mkdir(exist_ok=True)
+    (env_dir / "rag_tools.env").write_text(
+        "RAG_TEST_PASSWORD=from-plugin-env\n", encoding="utf-8"
+    )
+
+    env.dispose()  # 先卸 fixture 的装载，避免同名重复注册
+    dispose = env.plugin.setup(env.ctx)  # 重新装载（env 文件已就位）
+    import os
+    assert os.environ.get("RAG_TEST_PASSWORD") == "from-plugin-env"
+
+    dispose()
+    assert "RAG_TEST_PASSWORD" not in os.environ  # 解挂后环境零残留
+
+
+def test_setup_env_does_not_override_existing(env, monkeypatch):
+    monkeypatch.setenv("RAG_TEST_PASSWORD", "from-shell")
+    env_dir = env.workspace / "plugin_env"
+    env_dir.mkdir(exist_ok=True)
+    (env_dir / "rag_tools.env").write_text(
+        "RAG_TEST_PASSWORD=from-plugin-env\n", encoding="utf-8"
+    )
+
+    env.dispose()  # 先卸 fixture 的装载
+    dispose = env.plugin.setup(env.ctx)
+    import os
+    assert os.environ["RAG_TEST_PASSWORD"] == "from-shell"  # 已存在优先，文件只补缺
+    dispose()
+    assert os.environ["RAG_TEST_PASSWORD"] == "from-shell"  # 外部变量不被回收
+
+
+def test_explicit_env_file_missing_fails_loud_at_setup(tmp_path):
+    workspace = tmp_path / "ws5"
+    workspace.mkdir()
+    plugin = RagTools(
+        kbs_file=_kbs_file(tmp_path, workspace),
+        workspace=workspace,
+        env_file=tmp_path / "nope.env",  # 显式指定 → 必须存在
+    )
+    from agent_framework.envfile import EnvFileError
+    with pytest.raises(EnvFileError, match="不存在"):
+        plugin.setup(Context())
+
+
+def test_default_env_file_missing_is_ok(env):
+    # 默认路径没有 plugin_env/rag_tools.env → 可选缺省，装载不报错
+    env.dispose()
+    dispose = env.plugin.setup(env.ctx)
+    dispose()
+
+
+# ---------------------------------------------------------------------------
 # loader 集成：create_plugin 工厂 + 文件夹装载链路
 # ---------------------------------------------------------------------------
 
