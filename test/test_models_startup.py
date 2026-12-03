@@ -4,7 +4,8 @@
 - load_models_file：新格式 / 旧扁平格式自动迁移 / current 指向失效视为 None /
   文件缺失为空 / 坏格式 fail loud；
 - resolve_startup_llm：current 命中、唯一配置自动选中、多配置无 current 回退
-  环境变量、显式参数单项覆盖、api_key 以 models.json 为准、openai 默认兜底、
+  环境变量、显式参数单项覆盖、api_key 解析（内联旧格式兼容+迁移提示 /
+  api_key_env 指针 / 缺失回退核心层 LLM_API_KEY）、openai 默认兜底、
   ollama 缺配置退出、非本机无 key 退出；
 - save_models_file：统一新格式落盘（旧扁平格式就此升级）。
 """
@@ -279,3 +280,51 @@ def test_resolve_local_gw_without_key_is_allowed(monkeypatch):
         llm = _resolve(path, monkeypatch=monkeypatch)
     assert llm.profile == "local"
     assert llm.api_key == ""
+
+
+# ---------------------------------------------------------------------------
+# api_key 解析：新格式指针 / 回退 / 旧格式兼容
+# ---------------------------------------------------------------------------
+
+
+def _write_pointer_profile(tmp_path, profile: dict, name="models.json"):
+    data = {"current": "gw", "profiles": {"gw": profile}}
+    return _write(tmp_path, data, name=name)
+
+
+def test_resolve_api_key_env_pointer(monkeypatch, tmp_path):
+    """新格式：models.json 只存 api_key_env 指针，实际 key 在环境变量。"""
+    monkeypatch.setenv("MY_GW_KEY", "sk-from-env")
+    path = _write_pointer_profile(tmp_path, {
+        "base_url": "http://127.0.0.1:8900/v1",
+        "api_key_env": "MY_GW_KEY",
+        "model": "chat-pro",
+    })
+    llm = _resolve(path, monkeypatch=monkeypatch)
+    assert llm.api_key == "sk-from-env"
+    assert llm.profile == "gw"
+    assert any("MY_GW_KEY" in note for note in llm.notes)
+
+
+def test_resolve_api_key_env_unset_falls_back_to_core_env(monkeypatch, tmp_path):
+    """指针变量未设置 → 回退核心层默认 LLM_API_KEY。"""
+    monkeypatch.delenv("MISSING_KEY", raising=False)
+    path = _write_pointer_profile(tmp_path, {
+        "base_url": "http://127.0.0.1:8900/v1",
+        "api_key_env": "MISSING_KEY",
+        "model": "chat-pro",
+    })
+    llm = _resolve(path, env={"LLM_API_KEY": "core-key"}, monkeypatch=monkeypatch)
+    assert llm.api_key == "core-key"
+
+
+def test_resolve_legacy_inline_key_warns_migration(monkeypatch, tmp_path):
+    """旧格式内联 api_key 仍可用（兼容），但启动提示建议迁移。"""
+    path = _write_pointer_profile(tmp_path, {
+        "base_url": "http://127.0.0.1:8900/v1",
+        "api_key": "legacy-inline",
+        "model": "chat-pro",
+    })
+    llm = _resolve(path, monkeypatch=monkeypatch)
+    assert llm.api_key == "legacy-inline"  # 旧格式兼容读取
+    assert any("内联明文" in note and "迁移" in note for note in llm.notes)

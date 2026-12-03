@@ -7,11 +7,15 @@
     1. 命令行显式参数 --provider/--model/--base-url（单项覆盖）；
     2. models.json 命中的配置（``current`` 指定的那套；REPL 里
        ``/model add``、``/model <配置名>`` 会写入 current，下次启动自动使用）；
+       **密钥不存 models.json**：配置里只有 ``api_key_env``（环境变量名指针），
+       实际 key 在核心 .env（启动时自动加载，已存在的环境变量优先）；
+       旧格式的内联 api_key 仍兼容读取（启动提示建议迁移）；
     3. 环境变量 LLM_PROVIDER/LLM_MODEL/LLM_BASE_URL/LLM_API_KEY；
     4. 内置默认（openai + chat-lite @ http://127.0.0.1:10000/v1）。
 
-首次使用：设 ``$env:LLM_API_KEY = "..."`` 启动一次，REPL 里 ``/model add``
-保存网关配置后，之后启动直接读 models.json，不再依赖环境变量。
+首次使用：复制 .env.example 为 .env 填 LLM_API_KEY，REPL 里 ``/model add``
+保存网关配置（密钥自动写入 .env，models.json 只留指针），之后启动直接读
+models.json。
 
     # 常用参数
     ... -m agent_framework.cli --prompt "你好"          # headless：跑一轮就退出
@@ -50,6 +54,7 @@ from urllib.parse import urlparse
 from agent_framework import Context
 from agent_framework.agent_loop import Agent
 from agent_framework.compaction import Compactor
+from agent_framework.envfile import apply_env_vars, parse_env_file, upsert_env_file
 from agent_framework.guards import ToolGuards
 from agent_framework.approval import Approval
 from agent_framework.llm.base import LLMRequest, TextDelta
@@ -93,7 +98,8 @@ DEFAULT_SKILLS_DIR = r"C:\Users\dell\.config\TeleAgent\skills"
 
 _MODELS_FILE_NAME = "models.json"
 _MODELS_CURRENT_KEY = "current"    # 启动用的配置名（/model 切换/add 时写入）
-_MODELS_PROFILES_KEY = "profiles"  # 配置名 → {base_url, api_key, model, provider}
+_MODELS_PROFILES_KEY = "profiles"  # 配置名 → {base_url, api_key_env?, model, provider}
+_DEFAULT_API_KEY_ENV = "LLM_API_KEY"  # 核心层默认密钥变量名（.env 与环境变量共用）
 
 
 @dataclass(frozen=True)
@@ -162,6 +168,30 @@ def save_models_file(path: str | Path, current: str | None, profiles: dict[str, 
     )
 
 
+def _resolve_profile_api_key(entry: dict) -> tuple[str, str | None, bool]:
+    """解析一份配置的 api_key → (key, 来源变量名, 是否旧格式明文)。
+
+    优先级（高 → 低）：
+    1. 内联 ``api_key``（旧格式兼容；非空即用，环境变量不再覆盖）；
+    2. ``api_key_env`` 指向的环境变量（新格式：models.json 只存变量名）；
+    3. 核心层默认 ``LLM_API_KEY``；
+    4. 空串（本机网关免鉴权场景允许）。
+    """
+    inline = entry.get("api_key")
+    if inline:
+        return str(inline), None, True
+    env_name = entry.get("api_key_env")
+    if isinstance(env_name, str) and env_name.strip():
+        name = env_name.strip()
+        value = os.environ.get(name, "")
+        if value:
+            return value, name, False
+    fallback = os.environ.get(_DEFAULT_API_KEY_ENV, "")
+    if fallback:
+        return fallback, _DEFAULT_API_KEY_ENV, False
+    return "", None, False
+
+
 def resolve_startup_llm(
     *,
     provider_arg: str | None,
@@ -174,7 +204,8 @@ def resolve_startup_llm(
     优先级（高 → 低）：
     1. 命令行显式参数 --provider/--model/--base-url（单项覆盖）；
     2. models.json 命中的配置（``current`` 指定；未指定且仅一套时唯一自动选中），
-       api_key 以命中配置为准（非空即用，环境变量不再覆盖）；
+       api_key 解析顺序：内联 api_key（旧格式兼容）→ api_key_env 指向的环境
+       变量 → 核心层 LLM_API_KEY（见 _resolve_profile_api_key）；
     3. 环境变量 LLM_PROVIDER/LLM_MODEL/LLM_BASE_URL/LLM_API_KEY；
     4. 内置默认（openai + chat-lite @ http://127.0.0.1:10000/v1）。
 
@@ -222,11 +253,18 @@ def resolve_startup_llm(
         or os.environ.get("LLM_BASE_URL")
         or ""
     )
-    api_key = (
-        (entry.get("api_key") if entry else None)
-        or os.environ.get("LLM_API_KEY")
-        or ""
-    )
+    if entry:
+        api_key, key_env_name, legacy_inline = _resolve_profile_api_key(entry)
+        if legacy_inline:
+            notes.append(
+                f"[启动] ⚠ 配置 [{name}] 的 api_key 仍为内联明文（models.json）——"
+                f"建议迁移为 api_key_env + 核心 .env（/model add 自动用新格式）"
+            )
+        elif key_env_name:
+            notes.append(f"[启动] api_key ← 环境变量 {key_env_name}")
+    else:
+        # 无命中配置（文件缺失/回退链路）：直接用核心层默认密钥变量
+        api_key = os.environ.get(_DEFAULT_API_KEY_ENV, "")
 
     if provider == "ollama":
         # 本地 Ollama：无需 api-key；但模型与地址必须最终有值，不设默认。
@@ -244,8 +282,9 @@ def resolve_startup_llm(
             host = urlparse(base_url).hostname or ""
             if host not in ("localhost", "127.0.0.1", "::1"):
                 print(
-                    "缺少 key：请在 models.json 命中配置里填 api_key，"
-                    "或设置环境变量 LLM_API_KEY，或用 --provider ollama 走本地无 key 模型"
+                    "缺少 key：请在核心 .env 填 LLM_API_KEY"
+                    "（或配置 api_key_env 指向的变量），"
+                    "或用 --provider ollama 走本地无 key 模型"
                 )
                 sys.exit(2)
 
@@ -843,7 +882,7 @@ class App:
     def _apply_model_config(self, name: str, entry: dict) -> None:
         """用一份完整配置重建 llm 服务（换 url/key/model/provider 全都生效）。"""
         base_url = str(entry.get("base_url", "")).rstrip("/")
-        api_key = str(entry.get("api_key", ""))
+        api_key, _, _ = _resolve_profile_api_key(entry)  # 密钥走 api_key_env 指针，不存文件
         model = str(entry.get("model", ""))
         provider = str(entry.get("provider", "openai"))
         self._base_url = base_url
@@ -883,17 +922,30 @@ class App:
             ok, detail = await self._test_model(base_url, api_key, model, provider)
             if not ok:
                 return f"✗ 未通过，不保存。原因: {detail}"
+            # 密钥不进 models.json：存入核心 .env，配置里只留 api_key_env 指针
+            env_name = ""
+            if provider != "ollama" and api_key:
+                env_name = (
+                    input(f"  api-key 存入哪个 env 变量（默认 {_DEFAULT_API_KEY_ENV}，写入核心 .env）：").strip()
+                    or _DEFAULT_API_KEY_ENV
+                )
             profiles[name] = {
                 "base_url": base_url,
-                "api_key": api_key,
                 "model": model,
                 "provider": provider,
             }
+            if env_name:
+                profiles[name]["api_key_env"] = env_name
+                env_path = self._models_file.parent / ".env"
+                try:
+                    upsert_env_file(env_path, env_name, api_key)
+                except OSError as exc:
+                    return f"已测通，但密钥写入 {env_path} 失败: {exc}（配置未保存）"
             self._save_models_config(name, profiles)  # 记为启动配置，下次启动自动使用
             self._apply_model_config(name, profiles[name])
             return (
                 f"✓ [{name}] 已保存并切换（已设为启动配置，重启自动生效）: {model} @ {base_url}\n"
-                f"  配置文件: {self._models_file}（含明文 api-key，勿提交版本库/外传）"
+                f"  api-key 已写入 {env_path} 的 {env_name}（models.json 只留指针，不再存明文）"
             )
 
         if not arg:
@@ -914,7 +966,11 @@ class App:
                 for name, entry in profiles.items():
                     running = " ← 当前" if entry.get("model") == current and entry.get("base_url") == self._base_url else ""
                     startup = " ← 启动配置" if name == startup_current else ""
-                    lines.append(f"  - {name}: {entry.get('model')} @ {entry.get('base_url')}{running}{startup}")
+                    key_src = entry.get("api_key_env") or ("内联明文(旧格式)" if entry.get("api_key") else "-")
+                    lines.append(
+                        f"  - {name}: {entry.get('model')} @ {entry.get('base_url')}"
+                        f"  key←{key_src}{running}{startup}"
+                    )
             lines.append("切换: /model <模型名|配置名>（配置切换会记为启动配置，重启生效）   新增: /model add")
             return "\n".join(lines)
 
@@ -1153,7 +1209,7 @@ _HELP = """可用命令:
   /sessions  列出历史会话（带序号/时间/事件数/首句预览）
   /resume N  恢复第 N 号历史会话（也可用 /resume <会话id>）
   /model     查看/切换模型（无参列出；/model <配置名> 切换并记为启动配置，重启生效）
-  /model add 新增模型配置（填 api-key/url/模型名，测通后保存，并设为启动配置）
+  /model add 新增模型配置（填 api-key/url/模型名，测通后保存，密钥写入核心 .env）
   /agents    查看已加载的 AGENTS.md 项目须知
   /clear     开新会话
   /exit      退出"""
@@ -1198,6 +1254,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
+
+    # 核心层 env：项目根 .env 只补缺（已存在的环境变量优先，文件只补缺）
+    root = Path(__file__).resolve().parents[2]
+    apply_env_vars(parse_env_file(root / ".env"))
 
     workspace = Path(args.workspace)
     models_file = (
