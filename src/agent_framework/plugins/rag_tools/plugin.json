@@ -1,0 +1,10 @@
+{
+  "name": "rag_tools",
+  "version": "0.1.0",
+  "description": "本地知识库语义检索：pgvector 精确 KNN + OpenAI 兼容 embedding，标题感知切块，幂等索引带文件哈希对账，权限白名单默认只读",
+  "entry": "plugin.py",
+  "enabled": true,
+  "author": "harness",
+  "tools": ["rag_search", "rag_index", "rag_status"],
+  "assets": []
+}
