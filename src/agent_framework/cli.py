@@ -41,6 +41,8 @@ import json
 import os
 import re
 import sys
+import tempfile
+
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
@@ -64,7 +66,9 @@ from agent_framework.plugins.loader import (
     load_plugins,
 )
 from agent_framework.plugins.mcp import McpConfigError, McpTools
+from agent_framework.plugins.readonly_guards import ReadOnlyGuards
 from agent_framework.plugins.repeat_tool_reminder import RepeatToolReminder
+from agent_framework.plugins.search_tools import BrowserSearchTools
 from agent_framework.plugins.shell_tools import ShellTools
 from agent_framework.plugins.skill_tools import SkillTools
 from agent_framework.plugins.web_tools import WebTools
@@ -278,6 +282,7 @@ class App:
         db_permissions_file: Path | None = None,
         mcp_config_file: Path | None = None,
         color: bool = True,
+        web_search: bool = True,
     ) -> None:
         self.ctx = Context()
         ctx = self.ctx
@@ -293,7 +298,9 @@ class App:
                 model_name=model, base_url=base_url, api_key=api_key
             )
         ctx.set_service("llm", llm_provider)
-        ctx.set_service("approval", Approval(ctx)._approval)
+        # 审批服务：ask 规则走到这里（模式/记忆见 approval.py；/permissions 切换）
+        self.approval = Approval(ctx, workspace=workspace)
+        ctx.set_service("approval", self.approval.ask)
         sections = [
             "你是一个通用智能体，可以读写文件、执行命令、联网搜索。",
         ]
@@ -325,12 +332,34 @@ class App:
         self._color = color
         self._plugins_dir = plugins_dir
         self._pending_plugins = []  # 外部插件（待异步装载，repl/run_once 开场执行）
+        self._pending_async: list = []  # 内置的异步插件（如 web_search 要起浏览器）
         self._load_warnings: list[str] = []
+        # web_search：驱动真实浏览器搜索（默认必应）。它与 web_fetch 互补——
+        # web_fetch 只能抓静态页，搜索引擎结果页/招聘站几乎全是动态渲染 + 反爬，
+        # 没有 web_search 时模型只能用 run_command 写 requests 脚本硬抓，必死。
+        self.search_tools: BrowserSearchTools | None = None
+        if web_search:
+            self.search_tools = BrowserSearchTools(
+                output_dir=str(Path(tempfile.gettempdir()) / "agent-framework-playwright")
+            )
+            self._pending_async.append(self.search_tools)
 
         self._mount_builtin(FsTools(workspace))
         self._mount_builtin(ShellTools(workspace))
         self._mount_builtin(WebTools())
-        self.host.mount(ToolGuards({"run_command": "allow"}, audit=False))
+        # 守卫链顺序（prev 先跑）：ReadOnlyGuards 先给只读命令打 readonly 标记，
+        # ToolGuards 再按规则决策（ask → 审批服务）。两条都在时只读命令免问。
+        self.host.mount(ReadOnlyGuards(audit=False))
+        self.host.mount(
+            ToolGuards(
+                {
+                    "run_command": "ask",
+                    "write_file": "ask",
+                    "edit_file": "ask",
+                },
+                audit=False,
+            )
+        )
         self._mount_builtin(RepeatToolReminder())
         # 探索预算提醒：线索不足时模型会无休止试探直至超时（实测 20+ 次调用），
         # 按调用数/连败数注入收束提醒（只提醒不否决，阈值依据评测 p90=10）。
@@ -339,7 +368,7 @@ class App:
         if skills_dirs:
             self._mount_skills(skills_dirs)
         root = Path(__file__).resolve().parents[2]
-        self.mcp: McpTools | None
+        self.mcp: McpTools | None = None
         if mcp_config_file:
             self._mount_mcp(mcp_config_file)
         self.session_log: SessionLog | None = None
@@ -427,6 +456,20 @@ class App:
 
     async def mount_external_plugins(self) -> None:
         """装载扫描到的外部插件与 MCP（amount 对同步/异步插件都兼容）。"""
+        # 内置异步插件（web_search 要起 playwright）：失败不致命——没有浏览器
+        # 只是少一个工具，其余能力照常（进警告，REPL 开场打印）。
+        pending_async, self._pending_async = self._pending_async, []
+        for plugin in pending_async:
+            try:
+                await self.host.amount(plugin)
+            except Exception as exc:
+                name = getattr(plugin, "name", type(plugin).__name__)
+                self._load_warnings.append(
+                    f"{name} 未装载: {type(exc).__name__}: {exc}"
+                )
+                if plugin is self.search_tools:
+                    self.search_tools = None
+
         pending, self._pending_plugins = self._pending_plugins, []
         for item in pending:
             try:
@@ -544,7 +587,8 @@ class App:
                 else:
                     state = "未运行"
                 lines.append(
-                    f"  - {row['name']}  [{state}]  工具 {row['tools']} 个  {row['command']}"
+                    f"  - {row['name']}  [{state}]  工具 {row['tools']} 个"
+                    f"  {row['command']}"
                 )
                 if row["error"]:
                     lines.append(f"      ⚠ {row['error']}")
@@ -582,6 +626,87 @@ class App:
                 f"已禁用（frontmatter enabled: false）: {', '.join(plugin.disabled)}"
             )
         lines.append("刷新: /skills refresh（新增技能无需重启）")
+        return "\n".join(lines)
+
+    def cmd_permissions(self, arg: str = "") -> str:
+        """审批策略：无参显示；``/permissions <mode>`` 切换；``/permissions clear`` 清记忆。"""
+        approval = getattr(self, "approval", None)
+        if approval is None:
+            return "审批服务未装载"
+        arg = arg.strip().lower()
+        if arg == "clear":
+            approval.clear_remembered()
+            return "已清除本会话的\"同类允许\"记忆"
+        if arg:
+            try:
+                approval.set_mode(arg)
+            except ValueError as exc:
+                return str(exc)
+            return f"审批模式已切换: {approval.mode}"
+        remembered = approval.remembered()
+        lines = [
+            f"审批模式: {approval.mode}",
+            "  auto   只读命令免问；workspace 内写入免问；其余逐次询问（默认）",
+            "  strict 全部逐次询问",
+            "  off    全部放行（显式 deny 规则仍由守卫层拦截）",
+            f"本会话已记住的同类允许: {len(remembered)} 条",
+        ]
+        lines.extend(f"  - {tool}: {subject}" for tool, subject in remembered[:10])
+        lines.append("切换: /permissions auto|strict|off    清记忆: /permissions clear")
+        return "\n".join(lines)
+
+    def cmd_prompt(self) -> str:
+        """提示词预算体检：system prompt 各段 + tools schema 的字符占用。
+
+        每轮请求都会重复计价这些内容，先量化再谈优化（宁缺勿滥）。
+        """
+        provider = self.ctx.get_optional_service("system_prompt")
+        if provider is None:
+            return "未装载 system_prompt 服务"
+        identity = getattr(provider, "_identity", None)
+        sections = getattr(provider, "_sections", [])
+        context = getattr(provider, "_context", None)
+        full = provider.build()
+
+        def line(label: str, text: str) -> str:
+            body = text.strip() if text else ""
+            first = body.splitlines()[0][:48] if body else "(空)"
+            return f"  - {label:<14} {len(body):>6} 字符   {first}"
+
+        lines = [f"system prompt 合计: {len(full)} 字符"]
+        if identity:
+            lines.append(line("身份段", identity))
+        for i, section in enumerate(sections, 1):
+            lines.append(line(f"固定段 #{i}", section))
+        if context:
+            lines.append(line("运行时上下文", context))
+
+        schemas = self.registry.schema()
+        tool_chars = sum(
+            len(t["function"]["name"]) + len(t["function"]["description"]) + 30
+            for t in schemas
+        ) + sum(len(json.dumps(t["function"]["parameters"], ensure_ascii=False)) for t in schemas)
+        lines.append(f"tools schema: {len(schemas)} 个工具, 约 {tool_chars} 字符")
+        # 单工具占用 top 5（description 已截断，仍可能接近上限）
+        per_tool = sorted(
+            (
+                (
+                    t["function"]["name"],
+                    len(t["function"]["description"])
+                    + len(json.dumps(t["function"]["parameters"], ensure_ascii=False)),
+                )
+                for t in schemas
+            ),
+            key=lambda x: x[1],
+            reverse=True,
+        )[:5]
+        if per_tool:
+            lines.append("  占用最大的 5 个工具:")
+            lines.extend(f"    - {name}  {size} 字符" for name, size in per_tool)
+
+        budget = len(full) + tool_chars
+        lines.append(f"每轮固定开销合计: 约 {budget} 字符（不含对话历史）")
+        lines.append("优化方向: 精简长段/AGENTS.md；不用的 MCP server 先 /mcp off；description 已自动截断至 500 字符")
         return "\n".join(lines)
 
     def cmd_events(self, arg: str = "") -> str:
@@ -899,10 +1024,18 @@ def _install_live_display(app: App, *, color: bool) -> list:
     async def on_tool_result(payload: dict) -> None:
         print(render_tool_result(payload, color=color), flush=True)
 
+    async def on_subagent_waiting(payload: dict) -> None:
+        nonlocal stream_active
+        prefix = "\n" if stream_active else ""
+        stream_active = False
+        ids = ", ".join(payload.get("agent_ids") or [])
+        print(f"{prefix}… 主代理挂起，等待后台子代理完成（{ids}）", flush=True)
+
     return [
         app.ctx.on("assistant/stream", on_stream),
         app.ctx.on("tool/started", on_tool_started),
         app.ctx.on("tool/result", on_tool_result),
+        app.ctx.on("subagent/waiting", on_subagent_waiting),
     ]
 
 
@@ -934,6 +1067,8 @@ async def repl(app: App, plain: bool, session_id: str | None) -> None:
         "/tools": app.cmd_tools,
         "/plugins": app.cmd_plugins,
         "/sessions": app.cmd_sessions,
+        "/prompt": app.cmd_prompt,
+        "/permissions": app.cmd_permissions,
     }
 
     while True:
@@ -964,6 +1099,10 @@ async def repl(app: App, plain: bool, session_id: str | None) -> None:
             continue
         if line == "/agents":
             print(app.cmd_agents())
+            continue
+        if line.startswith("/permissions"):
+            parts = line.split(maxsplit=1)
+            print(app.cmd_permissions(parts[1] if len(parts) > 1 else ""))
             continue
         if line.startswith("/events"):
             parts = line.split(maxsplit=1)
@@ -1008,6 +1147,8 @@ _HELP = """可用命令:
   /plugins   列出装载的插件（名称/版本/内置或外部/工具清单）
   /mcp       MCP server 状态表；/mcp on|off <server> 运行时启停
   /skills    技能清单（名称/简述/来源）；/skills refresh 热刷新
+  /permissions 审批策略（auto/strict/off）；/permissions clear 清"同类允许"记忆
+  /prompt    提示词预算体检（system prompt 各段 + tools schema 字符占用）
   /events    查看当前会话事件序列（树状人类可读；/events json 看原始 JSONL）
   /sessions  列出历史会话（带序号/时间/事件数/首句预览）
   /resume N  恢复第 N 号历史会话（也可用 /resume <会话id>）
@@ -1050,6 +1191,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--db-permissions", default=None, metavar="FILE",
                         help="数据库操作权限白名单（db_permissions.json，默认与 db-sources 同目录；不存在自动生成只读模板）")
     parser.add_argument("--plain", action="store_true", help="关闭流式逐字打印与实时过程显示")
+    parser.add_argument("--no-web-search", action="store_true",
+                        help="不装载 web_search（默认装载：驱动无头浏览器搜索，需 npx/playwright）")
     return parser.parse_args(argv)
 
 
@@ -1096,6 +1239,7 @@ def main(argv: list[str] | None = None) -> None:
         db_permissions_file=Path(args.db_permissions) if args.db_permissions else None,
         mcp_config_file=Path(args.mcp_config) if args.mcp_config else os.path.join(root,'mcp_servers.json'),
         color=supports_color() and not args.plain,
+        web_search=not args.no_web_search,
     )
     print(f"[工作环境]:{workspace}")
 

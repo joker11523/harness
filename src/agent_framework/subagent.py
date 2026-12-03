@@ -75,7 +75,7 @@ class SubagentTools:
         *,
         sessions_dir: str | Path,
         parent_session_id: str,
-        max_steps: int = 10,
+        max_steps: int = 20,
         max_result_chars: int = _MAX_RESULT_CHARS,
         git_root: str | Path | None = None,
         workspace_rebuilder: "Callable[[Path], Iterable] | None" = None,
@@ -93,6 +93,30 @@ class SubagentTools:
         # E1：后台子代理登记（async 派发 / send 追加对话 / dispose 取消）
         self._agents: dict[str, dict] = {}
         self._tasks: dict[str, asyncio.Task] = {}
+        # 收尾挂起用：每完成一个后台子代理 set 一次的"有变化"信号
+        self._changed: asyncio.Event | None = None
+
+    # ------------------------------------------------------------------
+    # 收尾挂起（agent_loop 消费面）
+    # ------------------------------------------------------------------
+
+    def pending_ids(self) -> list[str]:
+        """仍在运行的后台子代理 id 列表（空 = 没有要等的）。"""
+        return [
+            agent_id for agent_id, entry in self._agents.items() if not entry["done"]
+        ]
+
+    async def wait_for_one(self) -> None:
+        """挂起直到至少一个后台子代理完成（用于逐次消费完成通知）。
+
+        无 pending 时瞬时返回；挂在插件实例本身的 Event 上——母 turn 与子任务
+        必须处于同一事件循环（真实 CLI 即如此）。
+        """
+        if self._changed is None:
+            self._changed = asyncio.Event()
+        while self.pending_ids():
+            await self._changed.wait()
+            self._changed.clear()
 
     # ------------------------------------------------------------------
     # 插件入口
@@ -106,6 +130,9 @@ class SubagentTools:
             registry.register(self._spec(), self._make_runner(parent_ctx=ctx)),
             registry.register(self._send_spec(), self._make_sender(parent_ctx=ctx)),
         ]
+        # 注册为服务：agent_loop 收尾时查询"是否有后台子代理"，有则挂起等通知
+        # （而不是让母 turn 结束、通知永远等不到下一次用户输入）。
+        ctx.set_service("subagents", self)
 
         def dispose() -> None:
             # E1：卸载时取消仍在运行的后台子代理，避免孤儿任务
@@ -230,6 +257,9 @@ class SubagentTools:
                 entry["done"] = True
                 entry["answer"] = answer
             sub_ctx.unload_all()
+            # 唤醒可能在 run_turn 收尾处挂起的主代理
+            if self._changed is not None:
+                self._changed.set()
 
         parent_log = parent_ctx.get_optional_service("session_log")
         if parent_log is None:

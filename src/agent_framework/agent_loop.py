@@ -70,8 +70,10 @@ class Agent:
         claim_check_done = False  # 声明-实际一致性只校验一次（首个收尾文本）
         written_paths: list[str] = []  # 本 turn 成功写入的文件（声明比对用）
         force_wrap_pending = False  # 预算耗尽：下一 step 禁工具强制收尾
+        step_no = 0
         try:
-            for step_no in range(1, self._max_steps + 1):
+            while step_no < self._max_steps:
+                step_no += 1
                 step_id = f"{turn_id}-s{step_no}"
                 log.append(StepStart(session_id=sid, step_id=step_id))
 
@@ -160,6 +162,37 @@ class Agent:
                             )
                         )
                         continue
+
+                # 收尾前挂起：还有后台子代理在跑时，不结束本轮——挂起等完成
+                # 通知（通知已由 subagent 插件以 UserMessage 回写母日志），
+                # 醒来后进入下一个 step 让模型整合结果。等待不计入 max_steps
+                # （子任务时长不可控，计入会把正常长任务误判为调用循环）。
+                subagents = self._ctx.get_optional_service("subagents")
+                if subagents is not None and subagents.pending_ids():
+                    pending = len(subagents.pending_ids())
+                    log.append(
+                        UserMessage(
+                            session_id=sid,
+                            content=(
+                                "<system-reminder>\n"
+                                f"本轮还有 {pending} 个后台子代理在运行。"
+                                "主代理暂停并等待它们的完成通知；"
+                                "收到通知后整合结果并给出最终答复。"
+                                "\n</system-reminder>"
+                            ),
+                            source="subagent-wait",
+                        )
+                    )
+                    # 观察层：CLI 实时显示"主代理挂起等待"（事件总线只是广播）
+                    await self._ctx.emit(
+                        "subagent/waiting",
+                        {"agent_ids": subagents.pending_ids()},
+                    )
+                    # 等待全部完成（逐条唤醒，避免"完成→立刻又等"的空转）；
+                    # 醒来后进入下一个 step，让模型整合所有完成通知。
+                    while subagents.pending_ids():
+                        await subagents.wait_for_one()
+                    continue
                 break
             else:
                 raise RuntimeError(

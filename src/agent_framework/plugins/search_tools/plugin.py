@@ -110,15 +110,23 @@ class BrowserSearchTools:
 
         closed = False
 
-        async def dispose() -> None:
-            nonlocal closed
-            if closed:
-                return
-            closed = True
+        async def _cleanup_once() -> None:
             for disposer in reversed(disposers):
                 disposer()
             if owns and server is not None:   # 只关自己起的浏览器
                 await server.close()
+
+        def dispose() -> Any:
+            """幂等 disposer：首次调用返回清理协程（宿主 await）；后续调用返回 None。
+
+            与 McpTools 同款：Context.unload_all 会同步重放 effect，若 disposer
+            本身是 async 函数，二次调用会产出 never-awaited 的孤儿协程。
+            """
+            nonlocal closed
+            if closed:
+                return None
+            closed = True
+            return _cleanup_once()
 
         return dispose
 

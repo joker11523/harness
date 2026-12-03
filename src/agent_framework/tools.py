@@ -15,6 +15,25 @@ class ToolResult(BaseModel):
     result: Any
     call_id: str | None = None
     is_error: bool = False
+
+
+# 工具描述进模型请求时的长度上限。远端 MCP 工具（如浏览器类 server）常带
+# 数千字的说明，200 个工具的 description 本身就是一大块上下文；截断到
+# 此长度，保留前段（通常是"干什么"），裁掉使用示例/大段注意事项。
+MAX_DESCRIPTION_CHARS = 500
+
+
+def _clip_description(text: str, limit: int = MAX_DESCRIPTION_CHARS) -> str:
+    """截断工具描述（保留前 limit 字符，加省略标记）。
+
+    上下文预算纪律：description 进每次模型请求的 tools schema，长描述会被
+    每一轮重复计价。宁缺勿滥——保留开头"干什么"，牺牲尾部示例/说明。
+    """
+    if not text or len(text) <= limit:
+        return text or ""
+    return text[:limit].rstrip() + "…"
+
+
 class ToolRegistry:
     def __init__(self, ctx, *, default_timeout: float | None = None) -> None:
         self._ctx: Context = ctx
@@ -42,8 +61,16 @@ class ToolRegistry:
 
     def schema(self) -> list[dict]:
         return [
-            {"type": "function", "function": {"name": s.name, "description": s.description, "parameters": s.parameters}}
-            for s, _ in self._tools.values()]
+            {
+                "type": "function",
+                "function": {
+                    "name": s.name,
+                    "description": _clip_description(s.description),
+                    "parameters": s.parameters,
+                },
+            }
+            for s, _ in self._tools.values()
+        ]
 
     def entries(self) -> list[tuple[ToolSpec, Callable]]:
         """返回 (spec, fn) 列表（供子代理复制工具集等场景使用，只读语义）。"""
