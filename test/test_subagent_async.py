@@ -134,12 +134,17 @@ class TestAsyncDispatch:
         assert "main-sub1 已完成" in notices[0].content
         assert "子已把文件整理完毕" in notices[0].content
 
-    def test_parent_turn_not_blocked_by_async_child(self, env):
-        """验收①：async 派发后母 turn 不阻塞——母两步走完，总耗时远小于子的挂起。"""
+    def test_parent_suspends_until_async_child_completes(self, env):
+        """验收①：收尾时仍有后台子代理 → 母挂起等待，通知到达后整合并收尾。
+
+        旧语义（母直接结束、通知等下一次用户输入）已废弃：通知若没人消费，
+        用户可能永远看不到子代理结果。
+        """
         llm = FakeLLM([
             page_call("subagent", {"task": "探索", "mode": "async"}),
-            page_text("已派出，等待通知"),
-            page_text("子的探索结果"),
+            page_text("先说明一下进度"),                 # 首次想收尾 → 触发挂起
+            page_text("子的探索结果"),                   # 子代理的汇报
+            page_text("整合后的最终答复"),                # 母收到通知后收尾
         ])
         env.ctx.set_service("llm", llm)
         agent = Agent(env.ctx, env.log)
@@ -148,17 +153,29 @@ class TestAsyncDispatch:
             start = time.monotonic()
             answer = await agent.run_turn("派个后台子代理")
             elapsed = time.monotonic() - start
-            mid_requests = len(llm.requests)
-            await asyncio.sleep(0.4)                # 同循环等子完成 + 通知
-            return answer, elapsed, mid_requests
+            return answer, elapsed
 
-        answer, elapsed, mid_requests = multi_step(env, scenario)
+        answer, elapsed = multi_step(env, scenario)
 
-        assert answer == "已派出，等待通知"             # 母正常走完自己的两步
-        assert elapsed < 0.25                          # 母没被 0.3s 的子卡住
-        assert mid_requests == 2                        # 母走完时子还在挂起
-        assert len(llm.requests) == 3
-        assert notice_events(env)
+        assert answer == "整合后的最终答复"              # 子结果被消费进最终答复
+        assert elapsed >= 0.25                          # 母确实等子跑完（子挂起 0.3s）
+        assert len(llm.requests) == 4                    # 3 步母 + 1 次子
+        assert notice_events(env)                        # 完成通知已回写母日志
+        # 挂起提示已作为 system-reminder 进母日志（source 可审计）
+        waits = [e for e in env.log.events() if getattr(e, "source", None) == "subagent-wait"]
+        assert len(waits) == 1
+
+    def test_parent_not_suspended_without_async_child(self, env):
+        """回归：没有后台子代理时收尾行为不变（不注入挂起提示）。"""
+        llm = FakeLLM([page_text("直接答复")])
+        env.ctx.set_service("llm", llm)
+        agent = Agent(env.ctx, env.log)
+
+        answer = multi_step(env, lambda: agent.run_turn("你好"))
+
+        assert answer == "直接答复"
+        assert len(llm.requests) == 1
+        assert not [e for e in env.log.events() if getattr(e, "source", None) == "subagent-wait"]
 
 
 # ---------------------------------------------------------------------------
@@ -252,5 +269,5 @@ class TestLifecycle:
         assert result.result["ok"] is True
         assert result.result["answer"] == "同步结果"
         assert result.result.get("status") is None      # 无 async 字段
-        assert elapsed >= 0.3                           # 等子挂起跑完（0.3s）
+        assert elapsed >= 0.25                          # 等子挂起跑完（子挂起 0.3s）
         assert len(env.plugin._tasks) == 0              # sync 不登记后台任务

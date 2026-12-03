@@ -188,3 +188,34 @@ def test_two_tools_isolated(setup):
 
     assert r1.result == "q"
     assert r2.result == 3
+
+# ---------------------------------------------------------------------------
+# 工具描述截断（上下文预算）
+# ---------------------------------------------------------------------------
+
+def test_clip_description_truncates_long_text():
+    from agent_framework.tools import MAX_DESCRIPTION_CHARS, _clip_description
+
+    long_text = "干这件事。" + "示例：" + "x" * 2000
+    clipped = _clip_description(long_text)
+    assert len(clipped) == MAX_DESCRIPTION_CHARS + 1  # 前 500 + 省略号
+    assert clipped.endswith("…")
+    assert clipped.startswith("干这件事。")
+
+
+def test_clip_description_keeps_short_text():
+    from agent_framework.tools import _clip_description
+
+    assert _clip_description("短描述") == "短描述"
+    assert _clip_description("") == ""
+
+
+def test_schema_applies_description_clip():
+    ctx = Context()
+    registry = ToolRegistry(ctx)
+    registry.register(
+        ToolSpec(name="long", description="y" * 5000, parameters={}), lambda a: a
+    )
+    schema = registry.schema()
+    assert schema[0]["function"]["description"].endswith("…")
+    assert len(schema[0]["function"]["description"]) <= 501
