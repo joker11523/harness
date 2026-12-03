@@ -9,9 +9,9 @@
 
     核心层  <项目根>/.env            → LLM_API_KEY / LLM_BASE_URL / LLM_MODEL
               （模板：.env.example，复制后填写）
-    插件层  workspace/plugin_env/rag_tools.env
+    插件层  plugins/rag_tools/.env（随插件目录走）
               → RAG_PG_PASSWORD / EMBED_API_KEY
-              （模板：plugins/rag_tools/env.example，复制到上述路径后填写；
+              （模板：plugins/rag_tools/env.example，复制为同目录 .env 后填写；
                插件 setup 时自动注入、dispose 时自动回收）
 
 运行::
@@ -30,6 +30,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from agent_framework.envfile import apply_env_vars, parse_env_file  # noqa: E402
+from agent_framework.plugins.rag_tools import plugin as _rag_plugin  # noqa: E402
+
+# 插件专属 env 文件 = 插件目录内 .env（随插件目录走，解挂即带走）
+PLUGIN_ENV_FILE = Path(_rag_plugin.__file__).resolve().parent / ".env"
 
 WORKSPACE = ROOT / "workspace"
 CORPUS = WORKSPACE / "corpus" / "self_docs"
@@ -55,15 +59,14 @@ def seed_corpus() -> int:
 def seed_config() -> None:
     """生成知识库定义与权限文件（已存在则跳过，不覆盖用户改动）。
 
-    embedding 配置从插件层 env（workspace/plugin_env/rag_tools.env）读取
+    embedding 配置从插件层 env（plugins/rag_tools/.env）读取
     可选覆盖项（EMBED_BASE_URL / EMBED_MODEL / EMBED_DIM / EMBED_API_KEY），
     缺省用本地网关默认值；生成后冻结进 rag_sources.json——后续要改
     直接改 JSON（一份真相源），env 只管密钥。
     """
     plug_env: dict[str, str] = {}
-    plug_env_path = WORKSPACE / "plugin_env" / "rag_tools.env"
-    if plug_env_path.is_file():
-        plug_env = parse_env_file(plug_env_path)
+    if PLUGIN_ENV_FILE.is_file():
+        plug_env = parse_env_file(PLUGIN_ENV_FILE)
 
     if not KBS_FILE.is_file():
         embedding = {
@@ -103,7 +106,7 @@ async def main() -> None:
     if not api_key:
         print("缺少 LLM_API_KEY：请复制 .env.example 为 .env 并填写（核心层）")
         return
-    # RAG_PG_PASSWORD 由插件层 env（workspace/plugin_env/rag_tools.env）在
+    # RAG_PG_PASSWORD 由插件层 env（plugins/rag_tools/.env，随插件目录走）在
     # 插件装载时自动注入，这里不再预检——密码错误会在调用时以 RagError 明确报出
 
     from agent_framework import Context

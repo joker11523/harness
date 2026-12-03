@@ -17,14 +17,16 @@
 3. **凭证不落盘**：PG 密码与 embedding API key 都只存环境变量名；
    实际值放插件专属 env 文件（见下），不进系统环境变量。
 
-## 插件专属 env 文件（可随插件解挂）
+## 插件专属 env 文件（随插件目录走，可随解挂带走）
 
-- 默认路径 ``workspace/plugin_env/rag_tools.env``（可选：缺文件即未配置）；
+- 默认路径 ``<插件目录>/.env``（即本文件所在目录）——插件目录是自包含单元：
+  拷贝/迁移/解挂插件时 env 一起带走，workspace 不留垃圾；
 - 构造参数 ``env_file=...`` 显式指定时文件必须存在（拼错路径立即暴露）；
 - **setup 时注入、dispose 时回收**：只注入 os.environ 里不存在的键
   （已存在的环境变量优先，文件只补缺），回收只删自己注入的键——
   插件解挂后核心环境零污染；
-- 模板见本目录 ``env.example``（随插件分发），实际文件已被 .gitignore 排除。
+- 模板见本目录 ``env.example``（随插件分发），实际 ``.env`` 已被 .gitignore
+  排除（``.env`` 模式匹配任意层级）。
 
 ## 失败分级
 
@@ -124,9 +126,12 @@ class RagTools:
         self._store_override = store
         self._embedders: dict[str, EmbeddingBackend] = {}
         self._stores: dict[str, object] = {}
-        # 插件专属 env 文件：显式传入必须存在（fail loud）；默认路径可选
+        # 插件专属 env 文件：默认 <插件目录>/.env（随插件目录走）；显式传入必须存在
         self._env_required = env_file is not None
-        self._env_file = Path(env_file) if env_file else self.workspace / "plugin_env" / f"{self.name}.env"
+        self._env_file = (
+            Path(env_file) if env_file
+            else Path(__file__).resolve().parent / ".env"
+        )
 
     # ------------------------------------------------------------------
     # 插件入口
@@ -451,7 +456,7 @@ def create_plugin(config: dict) -> RagTools:
     - ``workspace``：工作区根（相对路径基准）
     - ``rag_sources_file``：知识库定义（缺省取 workspace/rag_sources.json）
     - ``rag_permissions_file``：权限白名单（缺省取定义文件同目录 rag_permissions.json）
-    - ``rag_env_file``：插件专属 env 文件（缺省取 workspace/plugin_env/rag_tools.env）
+    - ``rag_env_file``：插件专属 env 文件（缺省取插件目录内 .env，随插件目录走）
     """
     workspace = Path(config.get("workspace", "."))
     kbs_file = config.get("rag_sources_file") or workspace / "rag_sources.json"

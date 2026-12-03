@@ -14,7 +14,7 @@
 
 1. **操作白名单**（`rag_permissions.json`）：默认只读（search）；每次调用先查白名单，拒绝在打库之前发生；`rag_status` 属自省不要求权限。
 2. **路径守卫**：`rag_index` 的 path 解析后必须落在该知识库语料根内；语料根在装载期就校验必须位于 workspace 内——双重围栏，越界即拒。
-3. **凭证不落盘**：PG 密码只存环境变量名（`password_env`），embedding API key 同理（`api_key_env`）；配置文件可安全提交版本库。
+3. **凭证不落盘**：PG 密码与 embedding API key 都只存环境变量名（`password_env` / `api_key_env`），实际值放插件目录内的 `.env`（见下节），不进系统环境变量；配置文件可安全提交版本库。
 
 ## 确定性约定
 
@@ -65,7 +65,7 @@
 pip install "agent-framework[pgsql]"    # psycopg2-binary
 ```
 
-- **pgvector 服务端**：`docker run -d --name pgvector -e POSTGRES_PASSWORD=<密码> -v pgvector_data:/var/lib/postgresql/data -p 5432:5432 pgvector/pgvector:pg16`，首次使用需超级用户执行 `CREATE EXTENSION IF NOT EXISTS vector`（插件遇扩展缺失会给出带原因的明确报错）；密码填进 `workspace/plugin_env/rag_tools.env` 的 `RAG_PG_PASSWORD`；
+- **pgvector 服务端**：`docker run -d --name pgvector -e POSTGRES_PASSWORD=<密码> -v pgvector_data:/var/lib/postgresql/data -p 5432:5432 pgvector/pgvector:pg16`，首次使用需超级用户执行 `CREATE EXTENSION IF NOT EXISTS vector`（插件遇扩展缺失会给出带原因的明确报错）；密码填进本目录 `.env` 的 `RAG_PG_PASSWORD`；
 - **embedding 端点**：任何 OpenAI 兼容 `/v1/embeddings` 服务；网关需要鉴权时把 key 填进插件 env 的 `EMBED_API_KEY` 并在 rag_sources.json 里写 `"api_key_env": "EMBED_API_KEY"`；测试用 MockTransport 假端点，不联网。
 
 ## 用法
@@ -98,5 +98,6 @@ CLI：作为文件夹插件由 `--plugins-dir` 装载（`create_plugin(config)` 
 - `embedding.py`：后端协议 + OpenAI 兼容实现
 - `vectorstore.py`：pgvector 存储（精确 KNN + 幂等 upsert + 自愈建表）
 - `plugin.json`：清单
+- `env.example`：插件 env 模板（实际 `.env` 在本目录，gitignore 排除）
 
 > AI生成

@@ -291,16 +291,17 @@ def test_search_clips_long_text(env):
 # ---------------------------------------------------------------------------
 
 
-def test_setup_injects_env_and_dispose_recovers(env, monkeypatch):
+def test_setup_injects_env_and_dispose_recovers(env, tmp_path, monkeypatch):
     monkeypatch.delenv("RAG_TEST_PASSWORD", raising=False)
-    env_dir = env.workspace / "plugin_env"
-    env_dir.mkdir(exist_ok=True)
-    (env_dir / "rag_tools.env").write_text(
-        "RAG_TEST_PASSWORD=from-plugin-env\n", encoding="utf-8"
-    )
+    env_file = tmp_path / "plugin.env"
+    env_file.write_text("RAG_TEST_PASSWORD=from-plugin-env\n", encoding="utf-8")
 
-    env.dispose()  # 先卸 fixture 的装载，避免同名重复注册
-    dispose = env.plugin.setup(env.ctx)  # 重新装载（env 文件已就位）
+    env.dispose()  # 先卸 fixture 装载，避免同名重复注册
+    plugin = RagTools(
+        kbs_file=env.kbs, permissions_file=env.perms, workspace=env.workspace,
+        embedder=FakeEmbedder(), store=FakeStore(), env_file=env_file,
+    )
+    dispose = plugin.setup(env.ctx)
     import os
     assert os.environ.get("RAG_TEST_PASSWORD") == "from-plugin-env"
 
@@ -308,16 +309,17 @@ def test_setup_injects_env_and_dispose_recovers(env, monkeypatch):
     assert "RAG_TEST_PASSWORD" not in os.environ  # 解挂后环境零残留
 
 
-def test_setup_env_does_not_override_existing(env, monkeypatch):
+def test_setup_env_does_not_override_existing(env, tmp_path, monkeypatch):
     monkeypatch.setenv("RAG_TEST_PASSWORD", "from-shell")
-    env_dir = env.workspace / "plugin_env"
-    env_dir.mkdir(exist_ok=True)
-    (env_dir / "rag_tools.env").write_text(
-        "RAG_TEST_PASSWORD=from-plugin-env\n", encoding="utf-8"
-    )
+    env_file = tmp_path / "plugin.env"
+    env_file.write_text("RAG_TEST_PASSWORD=from-plugin-env\n", encoding="utf-8")
 
-    env.dispose()  # 先卸 fixture 的装载
-    dispose = env.plugin.setup(env.ctx)
+    env.dispose()  # 先卸 fixture 装载
+    plugin = RagTools(
+        kbs_file=env.kbs, permissions_file=env.perms, workspace=env.workspace,
+        embedder=FakeEmbedder(), store=FakeStore(), env_file=env_file,
+    )
+    dispose = plugin.setup(env.ctx)
     import os
     assert os.environ["RAG_TEST_PASSWORD"] == "from-shell"  # 已存在优先，文件只补缺
     dispose()
@@ -337,11 +339,15 @@ def test_explicit_env_file_missing_fails_loud_at_setup(tmp_path):
         plugin.setup(Context())
 
 
-def test_default_env_file_missing_is_ok(env):
-    # 默认路径没有 plugin_env/rag_tools.env → 可选缺省，装载不报错
-    env.dispose()
-    dispose = env.plugin.setup(env.ctx)
-    dispose()
+def test_default_env_path_is_plugin_dir(tmp_path):
+    """默认 env 路径 = 插件目录内 .env（随插件目录走，解挂即带走）。"""
+    import agent_framework.plugins.rag_tools.plugin as rag_plugin_module
+
+    expected = Path(rag_plugin_module.__file__).resolve().parent / ".env"
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    plugin = RagTools(kbs_file=_kbs_file(tmp_path, workspace), workspace=workspace)
+    assert plugin._env_file == expected
 
 
 # ---------------------------------------------------------------------------
