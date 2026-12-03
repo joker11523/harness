@@ -112,3 +112,58 @@ def test_remove_only_listed_keys(clean_env):
     remove_env_vars(injected)
     assert "RAG_TEST_VAR" not in os.environ
     remove_env_vars(injected)  # 幂等：再回收一次不报错
+
+
+# ---------------------------------------------------------------------------
+# upsert_env_file
+# ---------------------------------------------------------------------------
+
+
+def test_upsert_creates_new_file_with_parents(tmp_path):
+    from agent_framework.envfile import upsert_env_file
+
+    target = tmp_path / "deep" / "dir" / ".env"
+    upsert_env_file(target, "LLM_API_KEY", "sk-123")
+    assert parse_env_file(target) == {"LLM_API_KEY": "sk-123"}
+
+
+def test_upsert_replaces_existing_key_preserving_comments(tmp_path):
+    from agent_framework.envfile import upsert_env_file
+
+    f = _write(
+        tmp_path / ".env",
+        "# 核心层配置\nLLM_API_KEY=old\nLLM_MODEL=chat-lite\n# 尾注释\n",
+    )
+    upsert_env_file(f, "LLM_API_KEY", "new-key")
+    content = f.read_text(encoding="utf-8")
+    assert "LLM_API_KEY=new-key" in content
+    assert "LLM_MODEL=chat-lite" in content  # 其他行原样保留
+    assert "# 核心层配置" in content  # 注释原样保留
+    assert "old" not in content  # 旧值被替换而非追加
+    assert parse_env_file(f)["LLM_API_KEY"] == "new-key"
+
+
+def test_upsert_appends_when_key_missing(tmp_path):
+    from agent_framework.envfile import upsert_env_file
+
+    f = _write(tmp_path / ".env", "# 注释\nA=1\n")
+    upsert_env_file(f, "B", "2")
+    vars = parse_env_file(f)
+    assert vars == {"A": "1", "B": "2"}
+
+
+def test_upsert_only_touches_target_key(tmp_path):
+    """值里含 = 的键（如 DSN）不会被误匹配替换。"""
+    from agent_framework.envfile import upsert_env_file
+
+    f = _write(tmp_path / ".env", "DSN=postgresql://u:p@h/db?x=1\nKEY=old\n")
+    upsert_env_file(f, "KEY", "new")
+    assert parse_env_file(f)["DSN"] == "postgresql://u:p@h/db?x=1"
+    assert parse_env_file(f)["KEY"] == "new"
+
+
+def test_upsert_rejects_bad_key(tmp_path):
+    from agent_framework.envfile import upsert_env_file
+
+    with pytest.raises(EnvFileError, match="非法 env 键名"):
+        upsert_env_file(tmp_path / ".env", "BAD=KEY", "v")

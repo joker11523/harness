@@ -86,4 +86,46 @@ def remove_env_vars(keys: list[str]) -> None:
         os.environ.pop(key, None)
 
 
-__all__ = ["EnvFileError", "parse_env_file", "apply_env_vars", "remove_env_vars"]
+def upsert_env_file(path: str | Path, key: str, value: str) -> Path:
+    """把 KEY=VALUE 写进 env 文件（存在则原地替换该行，其余行/注释原样保留）。
+
+    - 文件/父目录不存在则创建；
+    - 只匹配首个**非注释**的 ``{key}=`` 行替换；找不到就追加到末尾；
+    - 值不做引号包裹（写回的是原始值，读取端自行剥离引号）；
+    - 用途：``/model add`` 把测通的 api-key 落进核心 .env，
+      models.json 只留 ``api_key_env`` 指针，明文不再进配置文件。
+    """
+    file = Path(path)
+    if not key.strip() or "=" in key:
+        raise EnvFileError(f"非法 env 键名: {key!r}")
+    file.parent.mkdir(parents=True, exist_ok=True)
+    if file.is_file():
+        try:
+            lines = file.read_text(encoding="utf-8-sig").splitlines()
+        except OSError as exc:
+            raise EnvFileError(f"env 文件无法读取: {file} ({exc})") from exc
+    else:
+        lines = []
+    new_line = f"{key}={value}"
+    replaced = False
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and stripped.split("=", 1)[0].strip() == key:
+            lines[i] = new_line
+            replaced = True
+            break
+    if not replaced:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.append(new_line)
+    file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return file
+
+
+__all__ = [
+    "EnvFileError",
+    "parse_env_file",
+    "apply_env_vars",
+    "remove_env_vars",
+    "upsert_env_file",
+]
