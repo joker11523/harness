@@ -67,6 +67,28 @@ from agent_framework.plugins.protocol import Plugin
 MANIFEST_FILENAME = "plugin.json"
 DEFAULT_ENTRY = "plugin.py"
 
+# ---------------------------------------------------------------------------
+# 内置默认清单（无 plugins.json 时的兜底，顺序即守卫链/装载顺序）
+# ---------------------------------------------------------------------------
+
+DEFAULT_MANIFEST: dict[str, dict] = {
+    "injection_guards":     {"enabled": True},
+    "readonly_guards":      {"enabled": True},
+    "tool_guards":          {"enabled": True},
+    "fs_tools":             {"enabled": True},
+    "shell_tools":          {"enabled": True},
+    "web_tools":            {"enabled": True},
+    "memory":               {"enabled": True},
+    "rag_tools":            {"enabled": True},
+    "monotonic_guards":     {"enabled": True},
+    "repeat_tool_reminder": {"enabled": True},
+    "budget_reminder":      {"enabled": True},
+    "mcp":                  {"enabled": False},
+    "memory_core":          {"enabled": False},
+    "skill_tools":          {"enabled": False},
+    "db_tools":             {"enabled": False},
+}
+
 # 已加载的入口模块缓存：插件目录绝对路径 -> module（避免重复 import 与副作用二次执行）
 _module_cache: dict[str, Any] = {}
 
@@ -321,6 +343,73 @@ def manifest_skip_set(manifest: dict | None) -> set[str]:
         for name, entry in entries.items()
         if isinstance(entry, dict) and not entry.get("enabled", True)
     }
+
+
+def compose_plugins_config(
+    file_manifest: dict | None,
+    *,
+    workspace: str,
+    skills_dirs: list[str] | None = None,
+    mcp_config_file: str | None = None,
+    db_sources_file: str | None = None,
+    db_permissions_file: str | None = None,
+    web_search: bool = True,
+) -> dict[str, dict]:
+    """三步合成最终插件配置：内置默认 → plugins.json 覆盖 → CLI 参数注入/剔除。
+
+    返回 ``{插件名: {"enabled": bool, "config": {...}}}``（dict 顺序即装载顺序），
+    直接交给 ``load_manifest_plugins(plugins_dir, {"plugins": <返回值>})``。
+
+    CLI 参数是运行时事实，优先级最高：
+    - workspace 强制注入 fs/shell 的 root；
+    - web_search=False → web_tools 移除（参数优先于清单）；
+    - skills_dirs 为空 → skill_tools 移除；
+    - mcp_config_file 未提供 → mcp 移除；
+    - db_sources_file 未提供 → db_tools 移除。
+    """
+    merged = {name: dict(entry) for name, entry in DEFAULT_MANIFEST.items()}
+
+    for name, entry in ((file_manifest or {}).get("plugins") or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        if name in merged:
+            merged[name]["enabled"] = entry.get("enabled", merged[name]["enabled"])
+            config = dict(merged[name].get("config") or {})
+            config.update(entry.get("config") or {})
+            merged[name]["config"] = config
+        else:
+            merged[name] = dict(entry)          # 清单里的新插件（默认之外）
+
+    def _inject(name: str, **config) -> None:
+        entry = merged.setdefault(name, {"enabled": True})
+        entry["enabled"] = True
+        merged_config = dict(entry.get("config") or {})
+        merged_config.update(config)
+        entry["config"] = merged_config
+
+    _inject("fs_tools", root=workspace)
+    _inject("shell_tools", root=workspace)
+
+    if not web_search:
+        merged.pop("web_tools", None)
+    if not skills_dirs:
+        merged.pop("skill_tools", None)
+    else:
+        _inject("skill_tools", skills_dirs=list(skills_dirs))
+    if not mcp_config_file:
+        merged.pop("mcp", None)
+    else:
+        _inject("mcp", servers_path=mcp_config_file)
+    if not db_sources_file:
+        merged.pop("db_tools", None)
+    else:
+        _inject(
+            "db_tools",
+            db_sources_file=db_sources_file,
+            db_permissions_file=db_permissions_file,
+            workspace=workspace,
+        )
+    return merged
 
 
 def load_manifest_plugins(

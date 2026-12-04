@@ -32,7 +32,7 @@
     dispose = plugin.setup(ctx)   # 注册 7 个工具；dispose() 整组撤销
 
     # 或走文件夹插件工厂（--plugins-dir 外部装载）：
-    def create_plugin(config) -> DbTools  # 从 config 取 db_sources_file / db_permissions_file / workspace
+    def create_plugin(config: dict) -> DbTools:
 """
 from __future__ import annotations
 

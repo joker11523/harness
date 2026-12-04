@@ -68,6 +68,7 @@ from agent_framework.plugins.host import PluginHost
 from agent_framework.plugins.loader import (
     PluginLoaderError,
     PluginManifest,
+    compose_plugins_config,
     load_manifest_plugins,
     load_plugins,
     manifest_skip_set,
@@ -391,119 +392,49 @@ class App:
                 self._plugins_manifest = None
         skip = self._manifest_skip
 
-        if "fs_tools" not in skip:
-            self._mount_builtin(FsTools(self._manifest_config("fs_tools", "root", workspace)))
-        if "shell_tools" not in skip:
-            self._mount_builtin(ShellTools(self._manifest_config("shell_tools", "root", workspace)))
-        if web_search and "web_tools" not in skip:
-            self._mount_builtin(WebTools())
-        # 守卫链顺序（prev 先跑）：ReadOnlyGuards 先给只读命令打 readonly 标记，
-        # ToolGuards 再按规则决策（ask → 审批服务）。两条都在时只读命令免问。
-        if "readonly_guards" not in skip:
-            self.host.mount(ReadOnlyGuards(audit=False))
-        if "tool_guards" not in skip:
-            self.host.mount(
-                ToolGuards(
-                    {
-                        "run_command": "ask",
-                        "write_file": "ask",
-                        "edit_file": "ask",
-                    },
-                    audit=False,
-                )
+        # E-清单驱动装载：内置默认清单 → plugins.json 覆盖 → CLI 参数注入/剔除，
+        # 三步合成最终配置后统一走 loader。清单是唯一事实来源，
+        # 改一个布尔重启即生效；没有双轨制（不存在"谁都不挂"的插件）。
+        composed = compose_plugins_config(
+            self._plugins_manifest,
+            workspace=str(workspace),
+            skills_dirs=[str(d) for d in (skills_dirs or [])],
+            mcp_config_file=str(mcp_config_file) if mcp_config_file else None,
+            db_sources_file=str(db_sources_file) if db_sources_file else None,
+            db_permissions_file=str(db_permissions_file) if db_permissions_file else None,
+            web_search=web_search,
+        )
+        try:
+            mounted, _skipped, failed = load_manifest_plugins(
+                plugins_dir or Path(__file__).parent / "plugins",
+                {"plugins": composed},
             )
-        if "repeat_tool_reminder" not in skip:
-            self._mount_builtin(RepeatToolReminder())
-        # 探索预算提醒：线索不足时模型会无休止试探直至超时（实测 20+ 次调用），
-        # 按调用数/连败数注入收束提醒（只提醒不否决，阈值依据评测 p90=10）。
-        self._mount_builtin(BudgetReminder())
-        self.skill_tools: SkillTools | None = None
-        if skills_dirs and "skill_tools" not in skip:
-            self._mount_skills(skills_dirs)
-        root = Path(__file__).resolve().parents[2]
-        self.mcp: McpTools | None = None
-        if mcp_config_file and "mcp" not in skip:
-            self._mount_mcp(mcp_config_file)
+        except PluginLoaderError as exc:
+            # 清单级错误（错名等）进警告不挡启动：坏插件单独缺失好过整个 REPL 起不来
+            self._load_warnings.append(f"plugins.json 装载失败: {exc}")
+            mounted, _skipped, failed = [], [], []
+        for name, reason in failed:
+            self._load_warnings.append(f"plugins.json 装载失败 {name}: {reason}")
+        for lp in mounted:
+            self._manifests[lp.manifest.name] = lp.manifest
+            self.host.mount(lp.plugin)
+
+        # REPL 命令面引用的两个特殊插件（/mcp、/skills）从已装载集合取回；
+        # 清单未启用时为 None，命令自行报"未装载"
+        self.skill_tools: SkillTools | None = next(
+            (lp.plugin for lp in mounted if lp.manifest.name == "skill_tools"), None
+        )
+        self.mcp: McpTools | None = next(
+            (lp.plugin for lp in mounted if lp.manifest.name == "mcp"), None
+        )
         self.session_log: SessionLog | None = None
         self.agent: Agent | None = None
         self.sessions_dir = sessions_dir
         self.workspace = workspace
         # 旧版 *.jsonl 会话一次性导入 sqlite（幂等；无旧文件时零开销）
         SessionLog.migrate_legacy_jsonl(sessions_dir)
-        # 数据库工具：显式提供 --db-sources 才装载（无配置零开销）
-        # 放在 workspace/sessions_dir 就绪之后（构造需要）
-        if db_sources_file:
-            self._mount_db_tools(db_sources_file, db_permissions_file)
         # 外部插件扫描放在 workspace/sessions_dir 就绪之后（config 要用到）
         self._collect_external_plugins(plugins_dir)
-
-        # E-清单驱动装载：清单里 enabled 且不在硬编码名单的插件（memory、tool_guards
-        # 等）由 loader 装载；失败进警告不炸启动。清单里有 config 的内置插件，
-        # 硬编码挂载处也应读 config（fs/shell 的 root）。
-        if self._plugins_manifest is not None:
-            mounted, _skipped, failed = load_manifest_plugins(
-                plugins_dir or Path(__file__).parent, self._plugins_manifest
-            )
-            for name, reason in failed:
-                self._load_warnings.append(f"plugins.json 装载失败 {name}: {reason}")
-            builtin_managed = {
-                "fs_tools", "shell_tools", "web_tools", "readonly_guards",
-                "tool_guards", "repeat_tool_reminder", "budget_reminder",
-                "skill_tools", "mcp", "monotonic_guards", "injection_guards",
-            }
-            for lp in mounted:
-                if lp.manifest.name in builtin_managed:
-                    continue  # 已由硬编码段按清单挂载
-                self.host.mount(lp.plugin)
-                self._manifests[lp.manifest.name] = lp.manifest
-
-    def _manifest_config(self, name: str, key: str, default):
-        """集中清单里某插件的某项 config（未列清单/无该项 → default）。"""
-        if self._plugins_manifest is None:
-            return default
-        entry = (self._plugins_manifest.get("plugins") or {}).get(name) or {}
-        return (entry.get("config") or {}).get(key, default)
-
-    def _mount_skills(self, skills_dirs: list[Path]) -> None:
-        """装载技能插件（多目录合并）；扫描容错——坏技能/重名/坏目录进警告。"""
-        existing = [d for d in skills_dirs if Path(d).is_dir()]
-        for missing in [d for d in skills_dirs if not Path(d).is_dir()]:
-            self._load_warnings.append(f"技能目录不存在: {missing}")
-        if not existing:
-            return
-        try:
-            plugin = SkillTools(existing)
-        except Exception as exc:
-            self._load_warnings.append(f"skill_tools 未装载: {exc}")
-            return
-        self.skill_tools = plugin
-        self._mount_builtin(plugin)
-        self._load_warnings.extend(f"skill_tools: {w}" for w in plugin.warnings)
-
-    def _mount_mcp(self, config_file: Path) -> None:
-        """构造 MCP 插件（配置解析 fail loud 进警告）；进程启动在 mount_external_plugins。"""
-        try:
-            self.mcp = McpTools(config_file)
-        except (McpConfigError, ValueError) as exc:
-            self._load_warnings.append(f"mcp 未装载: {exc}")
-
-    def _mount_db_tools(
-        self, sources_file: Path, permissions_file: Path | None
-    ) -> None:
-        """装载 db_tools；坏配置 fail loud 进警告（不影响其他插件）。"""
-        from agent_framework.plugins.db_tools.permissions import PermissionsError
-        from agent_framework.plugins.db_tools.sources import SourcesError
-
-        try:
-            self._mount_builtin(
-                DbTools(
-                    sources_file=sources_file,
-                    permissions_file=permissions_file,
-                    workspace=self.workspace,
-                )
-            )
-        except (SourcesError, PermissionsError) as exc:
-            self._load_warnings.append(f"db_tools 未装载: {exc}")
 
     def _mount_builtin(self, plugin) -> None:
         """装载内置插件并登记包内 plugin.json 元数据（有则登记）。"""
