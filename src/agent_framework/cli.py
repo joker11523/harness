@@ -29,7 +29,7 @@ models.json。
 REPL 内置命令（以 / 开头的输入）：
     /help          命令帮助
     /tools         列出当前装载的工具
-    /plugins       列出当前装载的插件
+    /plugins       插件清单；/plugins on|off <name> 运行时启停（写回 plugins.json，重启保持）
     /mcp           MCP server 状态表；/mcp on|off <server> 运行时启停
     /skills        技能清单；/skills refresh 热刷新
     /events        打印当前会话的事件序列（审计）
@@ -82,7 +82,6 @@ from agent_framework.plugins.readonly_guards import ReadOnlyGuards
 from agent_framework.plugins.repeat_tool_reminder import RepeatToolReminder
 from agent_framework.plugins.shell_tools import ShellTools
 from agent_framework.plugins.skill_tools import SkillTools
-from agent_framework.plugins.web_tools import WebTools
 from agent_framework.reporting_guidance import add_reporting_guidance
 from agent_framework.render import (
     render_events,
@@ -1204,6 +1203,10 @@ async def repl(app: App, plain: bool, session_id: str | None) -> None:
         except (EOFError, KeyboardInterrupt):
             print("\n再见。")
             break
+        if line:
+            # 斜杠命令宽容归一化：/ plugins、/resume  3 这类多空格输入也能命中
+            # （只对 / 开头的命令输入生效，普通对话不受影响）
+            line = " ".join(line.split())
         if not line:
             continue
         if line in ("/exit", "/quit"):

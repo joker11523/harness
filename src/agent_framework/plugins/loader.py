@@ -77,7 +77,6 @@ DEFAULT_MANIFEST: dict[str, dict] = {
     "tool_guards":          {"enabled": True},
     "fs_tools":             {"enabled": True},
     "shell_tools":          {"enabled": True},
-    "web_tools":            {"enabled": True},
     "memory":               {"enabled": True},
     "rag_tools":            {"enabled": True},
     "monotonic_guards":     {"enabled": True},
@@ -440,7 +439,8 @@ def load_manifest_plugins(
     - ``enabled=true`` 且插件目录存在 → 装载（config = 全局 config 逐项覆盖 per-plugin config）；
     - ``enabled=false`` → 跳过（skipped 列表，供 CLI 显示"已禁用"）；
     - 清单里**未列出**的插件不装载（显式管理，不让 discovery 全自动上）；
-    - 清单列了但插件目录不存在 → fail loud（错名防护，防止配置写错静默失效）。
+    - 清单列了但插件目录不存在 → 同样跳过（插件是自包含单元，删了就是删了，
+      不该成为启动障碍；拼写错与主动删除无法区分，选择不阻母启动）。
 
     返回 (mounted, skipped, failed)。
     """
@@ -453,10 +453,11 @@ def load_manifest_plugins(
 
     for name, entry in entries.items():
         if name not in by_name:
-            raise PluginLoaderError(
-                f"plugins.json 里的插件 {name!r} 在 {plugins_dir} 中不存在"
-                "（检查插件名拼写/目录是否在 plugins 目录下）"
-            )
+            # 插件目录不存在（被删除/临时移走）：静默跳过，不阻母启动。
+            # 完全解耦的语义：清单声明“想要什么”，目录供给“有什么”，
+            # 供不上就先不装，而不是拦住整个启动。
+            skipped.append(name)
+            continue
         if not isinstance(entry, dict):
             raise PluginLoaderError(f"plugins.json 里 {name!r} 的条目必须是 JSON 对象")
         if not entry.get("enabled", True):

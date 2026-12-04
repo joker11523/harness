@@ -49,24 +49,6 @@ def test_cmd_prompt_without_provider(tmp_path, monkeypatch):
     assert "未装载" in app.cmd_prompt()
 
 
-def test_app_mounts_web_search_by_default(tmp_path, monkeypatch):
-    """web_search 默认开启：web_fetch 工具随内置 WebTools 装载。"""
-    monkeypatch.chdir(tmp_path)
-    app = App(
-        workspace=tmp_path / "workspace",
-        sessions_dir=tmp_path / "sessions",
-        skills_dirs=None,
-        api_key="k",
-        base_url="http://127.0.0.1:10000/v1",
-        model="chat-lite",
-        provider="openai",
-        mcp_config_file=None,
-    )
-    tools = {t["function"]["name"] for t in app.registry.schema()}
-    assert "web_fetch" in tools
-    assert "web_search" not in tools           # search_tools 已移除，只剩 web_fetch
-
-
 def test_app_can_disable_web_search(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     app = App(
