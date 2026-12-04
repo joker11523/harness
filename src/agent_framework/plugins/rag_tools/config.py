@@ -40,7 +40,9 @@ from pathlib import Path
 
 VALID_OPERATIONS = ("search", "index")
 VALID_STORE_TYPES = ("pgvector",)
-VALID_EMBEDDING_BACKENDS = ("openai",)
+# embedding 后端白名单：均为 OpenAI 兼容协议（共用 OpenAICompatEmbedder），
+# 差异只在 base_url/model/api_key_env 配置。新端点按协议接入即可加名。
+VALID_EMBEDDING_BACKENDS = ("openai", "siliconflow", "deepseek", "local")
 
 _PERMISSIONS_TEMPLATE = {
     "version": 1,

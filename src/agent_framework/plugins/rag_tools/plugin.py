@@ -452,14 +452,16 @@ class RagTools:
 def create_plugin(config: dict) -> RagTools:
     """文件夹插件工厂：从宿主 config 取路径。
 
-    config 约定（缺省值落 workspace）：
-    - ``workspace``：工作区根（相对路径基准）
-    - ``rag_sources_file``：知识库定义（缺省取 workspace/rag_sources.json）
+    config 约定（缺省全部落在**插件目录内**——插件是自包含单元，
+    定义/权限/数据随插件目录走，与 env 同惯例）：
+    - ``workspace``：工作区根（语料相对路径基准，宿主必传）
+    - ``rag_sources_file``：知识库定义（缺省取插件目录 rag_sources.json）
     - ``rag_permissions_file``：权限白名单（缺省取定义文件同目录 rag_permissions.json）
     - ``rag_env_file``：插件专属 env 文件（缺省取插件目录内 .env，随插件目录走）
     """
     workspace = Path(config.get("workspace", "."))
-    kbs_file = config.get("rag_sources_file") or workspace / "rag_sources.json"
+    plugin_dir = Path(__file__).resolve().parent
+    kbs_file = config.get("rag_sources_file") or plugin_dir / "rag_sources.json"
     return RagTools(
         kbs_file=kbs_file,
         permissions_file=config.get("rag_permissions_file"),
