@@ -1,0 +1,12 @@
+{
+  "kbs": {
+    "self_docs": {
+      "corpus_path": "corpus/self_docs",
+      "store": {"type": "pgvector", "host": "127.0.0.1", "port": 5432,
+                 "database": "postgres", "user": "postgres",
+                 "password_env": "RAG_PG_PASSWORD"},
+      "embedding": {"backend": "siliconflow", "base_url": "http://127.0.0.1:8900/v1",
+                     "model": "Qwen/Qwen3-VL-Embedding-8B", "api_key_env": "EMBED_API_KEY", "dim": 1024}
+    }
+  }
+}

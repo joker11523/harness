@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "_comment": "rag_tools 权限白名单。合法操作: search / index（rag_status 属自省不要求权限）。default 是未在 kbs 里单独配置的知识库的权限，缺省只能查（search）；kbs 里按知识库名（见 rag_sources.json）逐个覆盖。",
+  "default": [
+    "search"
+  ],
+  "kbs": {}
+}
