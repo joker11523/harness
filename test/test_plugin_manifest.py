@@ -6,9 +6,11 @@
 - 平铺文件发现：像插件才收（普通脚本不误入）
 - memory / tool_guards 插件的 create_plugin 工厂
 - CLI 集成：enabled=false 跳过硬编码挂载、清单 config 覆盖内置默认
+- CLI 运行时启停：/plugins on|off 的命令面（挂载 + 清单写回）
 """
 import asyncio
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -16,9 +18,11 @@ import pytest
 from agent_framework import Context
 from agent_framework.plugins.fs_tools.plugin import FsTools
 from agent_framework.plugins.loader import (
+    DEFAULT_MANIFEST,
     PluginLoaderError,
     discover_plugins,
     load_manifest_plugins,
+    load_plugin,
     manifest_skip_set,
 )
 from agent_framework.memory.plugin import MemoryPlugin
@@ -232,3 +236,98 @@ class TestFactories:
             [sys.executable, "-c", code], capture_output=True, text=True, timeout=30
         )
         assert "OK" in r.stdout, r.stderr
+
+# ---------------------------------------------------------------------------
+# CLI 运行时启停（/plugins on|off 命令面）
+# ---------------------------------------------------------------------------
+
+FAKE_MCP_SERVER = Path(__file__).with_name("fake_mcp_server.py")
+
+
+class TestRuntimeToggle:
+    def _app(self, tmp_path, mcp_servers_path=None):
+        from agent_framework.cli import App
+
+        ws = tmp_path / "workspace"
+        ws.mkdir(parents=True, exist_ok=True)
+        manifest_path = tmp_path / "plugins.json"
+        manifest = {"plugins": json.loads(json.dumps(DEFAULT_MANIFEST))}
+        if mcp_servers_path is not None:
+            manifest["plugins"]["mcp"] = {
+                "enabled": True, "config": {"servers_path": str(mcp_servers_path)},
+            }
+        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+        app = App(
+            workspace=ws,
+            sessions_dir=tmp_path / "sessions",
+            skills_dirs=None,
+            api_key="k",
+            base_url="http://127.0.0.1:10000/v1",
+            model="chat-lite",
+            provider="openai",
+            plugins_manifest=manifest_path,
+        )
+        return app, manifest_path
+
+    def test_off_and_on_sync_plugin(self, tmp_path):
+        """off：卸载 + 工具消失 + 清单写回 false；on：恢复。"""
+        app, manifest_path = self._app(tmp_path)
+
+        result = run(app.cmd_plugin_off("fs_tools"))
+        assert "已停用" in result
+        assert "fs_tools" not in app.host.mounted
+        assert "read_file" not in {t["function"]["name"] for t in app.registry.schema()}
+        disk = json.loads(manifest_path.read_text(encoding="utf-8"))
+        assert disk["plugins"]["fs_tools"]["enabled"] is False
+
+        result = run(app.cmd_plugin_on("fs_tools"))
+        assert "已启用" in result
+        assert "fs_tools" in app.host.mounted
+        assert "read_file" in {t["function"]["name"] for t in app.registry.schema()}
+        disk = json.loads(manifest_path.read_text(encoding="utf-8"))
+        assert disk["plugins"]["fs_tools"]["enabled"] is True
+
+    def test_off_memory_removes_tool(self, tmp_path):
+        app, manifest_path = self._app(tmp_path)
+
+        result = run(app.cmd_plugin_off("memory"))
+
+        assert "已停用" in result
+        assert "memory_search" not in {t["function"]["name"] for t in app.registry.schema()}
+
+    def test_off_not_mounted_plugin(self, tmp_path):
+        app, _ = self._app(tmp_path)
+        result = run(app.cmd_plugin_off("mcp"))       # mcp 默认未启用
+        assert "未在运行" in result
+
+    def test_on_unknown_plugin(self, tmp_path):
+        app, _ = self._app(tmp_path)
+        result = run(app.cmd_plugin_on("no_such"))
+        assert "未找到插件" in result
+
+    def test_mcp_on_off_async_plugin(self, tmp_path):
+        """async setup 插件（mcp 起子进程）：on 走 amount，off 走 aunmount。
+
+        on/off 两步必须在同一个事件循环里执行：mcp 的子进程与 reader task
+        绑定首次运行的 loop，跨 loop 卸载会撞 "Event loop is closed"。
+        （真实 REPL 全程单循环，无此约束——测试模拟同循环场景。）
+        """
+        servers_file = tmp_path / "mcp_servers.json"
+        servers_file.write_text(json.dumps({
+            "servers": {"fake": {"command": sys.executable, "args": [str(FAKE_MCP_SERVER)]}}
+        }), encoding="utf-8")
+        app, manifest_path = self._app(tmp_path, mcp_servers_path=servers_file)
+
+        async def scenario():
+            on = await app.cmd_plugin_on("mcp")
+            names = {t["function"]["name"] for t in app.registry.schema()}
+            off = await app.cmd_plugin_off("mcp")
+            return on, names, off
+
+        on, names, off = run(scenario())
+
+        assert "已启用" in on
+        assert "mcp__fake__echo" in names
+        assert "已停用" in off
+        assert "mcp__fake__echo" not in {t["function"]["name"] for t in app.registry.schema()}

@@ -67,10 +67,13 @@ from agent_framework.plugins.db_tools import DbTools
 from agent_framework.plugins.fs_tools import FsTools
 from agent_framework.plugins.host import PluginHost
 from agent_framework.plugins.loader import (
+    DEFAULT_MANIFEST,
     PluginLoaderError,
     PluginManifest,
     compose_plugins_config,
+    discover_plugins,
     load_manifest_plugins,
+    load_plugin,
     load_plugins,
     manifest_skip_set,
 )
@@ -374,6 +377,13 @@ class App:
         self._external: set[str] = set()
         self._color = color
         self._plugins_dir = plugins_dir
+        self._plugins_manifest_path = Path(plugins_manifest) if plugins_manifest else None
+        # 运行时参数存档：/plugins on|off 运行时启停时，重新合成该插件的 config
+        self._skills_dirs = list(skills_dirs or [])
+        self._mcp_config_file = Path(mcp_config_file) if mcp_config_file else None
+        self._db_sources_file = Path(db_sources_file) if db_sources_file else None
+        self._db_permissions_file = Path(db_permissions_file) if db_permissions_file else None
+        self._web_search = web_search
         self._pending_plugins = []  # 外部插件（待异步装载，repl/run_once 开场执行）
         self._pending_async: list = []  # 内置的异步插件（如 web_search 要起浏览器）
         self._load_warnings: list[str] = []
@@ -445,6 +455,85 @@ class App:
         SessionLog.migrate_legacy_jsonl(sessions_dir)
         # 外部插件扫描放在 workspace/sessions_dir 就绪之后（config 要用到）
         self._collect_external_plugins(plugins_dir)
+
+    # ------------------------------------------------------------------
+    # E-运行时插件启停（/plugins on|off）
+    # ------------------------------------------------------------------
+
+    def _read_plugins_manifest(self) -> dict:
+        """读集中清单；文件不存在/损坏 → 内置默认清单。"""
+        path = self._plugins_manifest_path
+        if path is not None and path.is_file():
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                self._load_warnings.append(f"plugins.json 读取失败，回退默认清单: {exc}")
+        return {"plugins": dict(DEFAULT_MANIFEST)}
+
+    def _persist_plugins_manifest(self, manifest: dict) -> None:
+        path = self._plugins_manifest_path or Path("plugins.json")
+        path.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+    def _set_plugin_enabled(self, name: str, enabled: bool) -> None:
+        """清单写回 enabled（文件不存在时先落默认清单），重启后保持。"""
+        manifest = self._read_plugins_manifest()
+        plugins = manifest.setdefault("plugins", {})
+        plugins.setdefault(name, {})["enabled"] = enabled
+        self._persist_plugins_manifest(manifest)
+
+    def _plugin_runtime_config(self, name: str) -> dict:
+        """该插件在当前会话下的运行配置 = compose 全量合成后取该项 config。"""
+        composed = compose_plugins_config(
+            self._read_plugins_manifest(),
+            workspace=str(self.workspace),
+            skills_dirs=list(self._skills_dirs),
+            mcp_config_file=str(self._mcp_config_file) if self._mcp_config_file else None,
+            db_sources_file=str(self._db_sources_file) if self._db_sources_file else None,
+            db_permissions_file=str(self._db_permissions_file) if self._db_permissions_file else None,
+            web_search=self._web_search,
+        )
+        return ((composed.get(name) or {}).get("config") or {})
+
+    async def cmd_plugin_on(self, name: str) -> str:
+        """运行时启用插件：清单写回 enabled=true → loader 装载 → 按分流挂载。"""
+        if name in self.host.mounted:
+            return f"[{name}] 已在运行"
+        plugins_dir = self._plugins_dir or Path(__file__).parent / "plugins"
+        matches = [m for m in discover_plugins(plugins_dir) if m.name == name]
+        if not matches:
+            return f"未找到插件 {name!r}（/plugins 查看可用列表）"
+
+        config = self._plugin_runtime_config(name)
+        try:
+            loaded = load_plugin(matches[0], config)
+        except Exception as exc:
+            return f"[{name}] 装载失败: {type(exc).__name__}: {exc}"
+        plugin = loaded.plugin
+        if inspect.iscoroutinefunction(plugin.setup):
+            await self.host.amount(plugin)
+        else:
+            self.host.mount(plugin)
+        self._manifests[name] = loaded.manifest
+        if name == "skill_tools":
+            self.skill_tools = plugin
+        if name == "mcp":
+            self.mcp = plugin
+        self._set_plugin_enabled(name, True)
+        return f"[{name}] 已启用（清单已写回 enabled=true，重启保持）"
+
+    async def cmd_plugin_off(self, name: str) -> str:
+        """运行时停用插件：aunmount + 清单写回 enabled=false。"""
+        if name not in self.host.mounted:
+            return f"[{name}] 未在运行"
+        await self.host.aunmount(name)
+        if name == "skill_tools":
+            self.skill_tools = None
+        if name == "mcp":
+            self.mcp = None
+        self._set_plugin_enabled(name, False)
+        return f"[{name}] 已停用（清单已写回 enabled=false，重启保持）"
 
     def _mount_builtin(self, plugin) -> None:
         """装载内置插件并登记包内 plugin.json 元数据（有则登记）。"""
@@ -1149,6 +1238,18 @@ async def repl(app: App, plain: bool, session_id: str | None) -> None:
         if line.startswith("/mcp"):
             parts = line.split(maxsplit=1)
             print(await app.cmd_mcp(parts[1] if len(parts) > 1 else ""))
+            continue
+        if line.startswith("/plugins"):
+            parts = line.split()
+            if len(parts) == 3 and parts[1] in ("on", "off"):
+                result = await (
+                    app.cmd_plugin_on(parts[2]) if parts[1] == "on"
+                    else app.cmd_plugin_off(parts[2])
+                )
+                print(result)
+            else:
+                print(app.cmd_plugins())
+                print("用法: /plugins on <name> | /plugins off <name>")
             continue
         if line.startswith("/skills"):
             parts = line.split(maxsplit=1)
