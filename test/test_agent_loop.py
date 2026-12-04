@@ -311,3 +311,72 @@ def test_system_prompt_comes_from_service(env):
     system = llm.requests[0].messages[0]
     assert system["role"] == "system"
     assert system["content"] == "第一段\n\n第二段\n\n第三段"
+
+# ---------------------------------------------------------------------------
+# E-可中断运行：turn 取消安全（/stop 与线程化输入的地基）
+# ---------------------------------------------------------------------------
+
+class TestTurnCancellation:
+    def test_cancelled_turn_still_logs_turn_end(self, env):
+        """中断的核心不变式：取消后 turn/end 仍落盘（日志完整性）。
+
+        FakeLLM 流式挂起模拟"模型一直在跑"；task.cancel() 模拟 /stop。
+        """
+        async def slow_stream(request):
+            await asyncio.sleep(5)          # 长时间流式挂起
+            yield Finish(reason="stop")     # 不会到达
+
+        env.ctx.set_service("llm", type("SlowLLM", (), {
+            "model_name": "fake",
+            "stream": staticmethod(lambda request: slow_stream(request)),
+        })())
+
+        agent = Agent(env.ctx, env.log)
+
+        async def scenario():
+            task = asyncio.create_task(agent.run_turn("打断我"))
+            await asyncio.sleep(0.05)        # 让 turn 真正开跑（turn/start 已落）
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            return env.log.events()
+
+        events = asyncio.run(scenario())
+
+        types = [e.type for e in events]
+        assert "turn/start" in types
+        assert "turn/end" in types           # ← 取消路径的 finally 仍落盘
+
+    def test_cancelled_mid_tool_logs_no_orphan_call(self, env):
+        """取消发生在工具调用等待中：不留下孤儿 tool/call（配对不变式）。"""
+
+        async def blocking_tool(args):
+            await asyncio.sleep(5)           # 工具卡住
+            return "never"
+
+        env.registry.register(
+            ToolSpec(name="block", description="卡住的工具"), blocking_tool,
+        )
+        # 剧本：页1 要求调 block（进入卡住的工具），页2 挂起（不会到达）
+        llm = FakeLLM([
+            [ToolCallChunk(id="c1", name="block", arguments="{}"), Finish(reason="tool_calls")],
+            [TextDelta(text="never"), Finish(reason="stop")],
+        ])
+        env.ctx.set_service("llm", llm)
+        agent = Agent(env.ctx, env.log)
+
+        async def scenario():
+            task = asyncio.create_task(agent.run_turn("x"))
+            await asyncio.sleep(0.05)
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            return env.log.events()
+
+        events = asyncio.run(scenario())
+        types = [e.type for e in events]
+        assert types.count("tool/call") == types.count("tool/result")  # 配对

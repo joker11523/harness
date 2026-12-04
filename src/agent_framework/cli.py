@@ -1197,20 +1197,77 @@ async def repl(app: App, plain: bool, session_id: str | None) -> None:
         "/permissions": app.cmd_permissions,
     }
 
-    while True:
+    # E-可中断运行：turn 跑在 task 里，输入移到线程池（不阻塞 loop）——
+    # 模型运行中用户仍可输入，/stop 触发 task.cancel() 中断本次运行。
+    turn_task: asyncio.Task | None = None
+
+    async def _finish_turn_task() -> tuple[bool, str | None, Exception | None]:
+        """等待/收割 turn task，返回 (was_cancelled, answer, error)。"""
+        nonlocal turn_task
+        assert turn_task is not None
         try:
-            line = input("\n你> ").strip()
+            answer = await turn_task
+            return False, answer, None
+        except asyncio.CancelledError:
+            return True, None, None
+        except Exception as exc:
+            return False, None, exc
+        finally:
+            turn_task = None
+
+    while True:
+        # 1) 上一轮 turn 若已跑完，在此收割结果（流式正文已实时打过）
+        if turn_task is not None and turn_task.done():
+            cancelled, answer, error = await _finish_turn_task()
+            if cancelled:
+                print("\n[已中断本次运行]")
+            elif error is not None:
+                print(f"[出错] {type(error).__name__}: {error}")
+            elif plain:
+                print(f"助手> {answer}")
+            else:
+                print()
+
+        # 2) 收输入（to_thread：loop 不被阻塞，turn 运行中也能读到用户输入）
+        prompt = "\n你> " + ("（运行中，输入 /stop 中断）" if turn_task else "")
+        try:
+            line = await asyncio.to_thread(input, prompt)
         except (EOFError, KeyboardInterrupt):
+            if turn_task is not None and not turn_task.done():
+                turn_task.cancel()
             print("\n再见。")
             break
+        line = line.strip()
         if line:
             # 斜杠命令宽容归一化：/ plugins、/resume  3 这类多空格输入也能命中
             # （只对 / 开头的命令输入生效，普通对话不受影响）
             line = " ".join(line.split())
         if not line:
             continue
+
+        # 3) /stop：中断正在运行的 turn（取消任务；agent_loop 的 finally
+        #    会落 turn/end 事件，中断也完整入日志）
+        if line == "/stop":
+            if turn_task is None or turn_task.done():
+                print("当前没有正在运行的回合")
+            else:
+                turn_task.cancel()
+                cancelled, _, error = await _finish_turn_task()
+                if cancelled:
+                    print("[已中断本次运行]")
+                elif error is not None:
+                    print(f"[出错] 中断时发生异常: {error}")
+            continue
+
+        # 4) turn 运行中：斜杠命令照常执行（loop 空闲），新对话则拒绝
+        if turn_task is not None and not turn_task.done() and not line.startswith("/"):
+            print("（本轮运行中——输入 /stop 中断后再发新消息）")
+            continue
+
         if line in ("/exit", "/quit"):
-            print("再见。")
+            if turn_task is not None and not turn_task.done():
+                turn_task.cancel()               # 退出时中断运行中的回合
+            print("\n再见。")
             break
         if line == "/clear":
             app.new_session()
@@ -1265,18 +1322,19 @@ async def repl(app: App, plain: bool, session_id: str | None) -> None:
             print(f"未知命令 {line}（/help 查看）")
             continue
 
+        # 对话：turn 跑在 task 里（非阻塞）——结果在循环顶收割；
+        # 运行中可输入 /stop 中断（见循环顶的 /stop 分支）
         assert app.agent is not None
-        try:
-            if plain:
+        if plain:
+            # plain 模式无流式渲染，保持同步语义（跑完直接看结果）
+            try:
                 answer = await app.agent.run_turn(line)
                 print(f"助手> {answer}")
-            else:
-                print()              # 提示词行后换行，流式正文直接打
-                await app.agent.run_turn(line)
-                print()              # 流结束后换行
-        except Exception as exc:
-            logger.exception("turn 失败")
-            print(f"[出错] {type(exc).__name__}: {exc}")
+            except Exception as exc:
+                logger.exception("turn 失败")
+                print(f"[出错] {type(exc).__name__}: {exc}")
+        else:
+            turn_task = asyncio.create_task(app.agent.run_turn(line))
 
     for disposer in disposers:
         disposer()

@@ -9,7 +9,7 @@
 3. llm / tools / system_prompt 全部从 ctx service 现取（无特权内核）。
 """
 from __future__ import annotations
-
+import asyncio
 import json
 import time
 
@@ -71,6 +71,7 @@ class Agent:
         written_paths: list[str] = []  # 本 turn 成功写入的文件（声明比对用）
         force_wrap_pending = False  # 预算耗尽：下一 step 禁工具强制收尾
         step_no = 0
+        pending_calls: list[dict] = []  # 已落 tool/call 未落 result 的挂起调用（取消安全用）
         try:
             while step_no < self._max_steps:
                 step_no += 1
@@ -78,7 +79,8 @@ class Agent:
                 log.append(StepStart(session_id=sid, step_id=step_id))
 
                 text, had_tools, wrote, force_wrap = await self._run_step(
-                    force_text_only=(nudges_left == 0) or force_wrap_pending
+                    force_text_only=(nudges_left == 0) or force_wrap_pending,
+                    pending_calls=pending_calls,
                 )
                 if text:
                     final_text = text
@@ -198,6 +200,22 @@ class Agent:
                 raise RuntimeError(
                     f"超过最大步数 {self._max_steps}，疑似模型陷入工具调用循环"
                 )
+        except asyncio.CancelledError:
+            # 取消安全：为已落 tool/call 但未落 result 的挂起调用补 is_error 结果，
+            # 恢复配对不变式——否则 replay 后下次请求 tool_calls 后缺 tool 消息，
+            # OpenAI 兼容接口直接 400。中断也保持日志完整（模型可见⟡已记录）。
+            for pc in pending_calls:
+                log.append(
+                    ToolResultEvent(
+                        session_id=sid,
+                        call_id=pc["call_id"],
+                        tool_name=pc["tool_name"],
+                        result="已中断本次运行，工具调用未完成",
+                        is_error=True,
+                    )
+                )
+            pending_calls.clear()
+            raise
         finally:
             log.append(TurnEnd(session_id=sid, turn_id=turn_id))
             await self._ctx.emit(
@@ -325,14 +343,16 @@ class Agent:
     # ------------------------------------------------------------------
 
     async def _run_step(
-        self, force_text_only: bool = False
+        self, force_text_only: bool = False, pending_calls: list[dict] | None = None
     ) -> tuple[str, bool, list[str], bool]:
         """跑一个 step。
 
         返回 (文本, 是否有工具调用, 本 step 成功写入的路径列表, 是否请求强制收尾)。
         第三个返回值供收尾声明比对（claim integrity）用；第四个是
         budget_reminder 等插件回报的 force_wrap（预算耗尽，建议禁工具收尾）。
+        pending_calls 是 run_turn 的挂起工具登记表（取消安全用，可 None 略过登记）。
         """
+        pending = pending_calls if pending_calls is not None else []
         log = self._session_log
         provider = self._ctx.get_service("llm")
         registry: ToolRegistry = self._ctx.get_service("tools")
@@ -364,7 +384,7 @@ class Agent:
 
         wrote: list[str] = []
         for call in calls:
-            w, force_wrap = await self._handle_tool_call(call, registry)
+            w, force_wrap = await self._handle_tool_call(call, registry, pending)
             if force_wrap:
                 return text, bool(calls), wrote, True
             if w:
@@ -373,7 +393,7 @@ class Agent:
         return text, bool(calls), wrote, False
 
     async def _handle_tool_call(
-        self, call: ToolCallChunk, registry: ToolRegistry
+        self, call: ToolCallChunk, registry: ToolRegistry, pending_calls: list[dict]
     ) -> tuple[str | None, bool]:
         """执行一次工具调用。
 
@@ -393,6 +413,8 @@ class Agent:
 
         # 先记模型的决定（决定先于执行，日志顺序也先于执行）
         log.append(ToolCall(session_id=sid, call_id=call.id, tool_name=call.name, args=args))
+        # 取消安全登记：已落 call 未落 result 的挂起窗口，从这里开始
+        pending_calls.append({"call_id": call.id, "tool_name": call.name})
 
         # 通知观察者：工具调用即将开始（实时显示层订阅；落日志在先，观察在后）
         await self._ctx.emit(
@@ -471,6 +493,11 @@ class Agent:
                 is_error=is_error,
             )
         )
+        # 配对恢复：result 已落，挂起窗口结束
+        for i, pc in enumerate(pending_calls):
+            if pc["call_id"] == call.id:
+                pending_calls.pop(i)
+                break
         # 观察事件：dict payload 带全量字段（含耗时），供实时显示/审计层订阅。
         # 注意这是 ctx 总线事件，与上面的 tool/result 落日志事件同名不同构——
         # 日志事件是唯一真相，总线事件只是广播。
