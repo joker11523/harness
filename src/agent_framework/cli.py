@@ -45,6 +45,7 @@ import inspect
 import json
 import os
 import re
+import signal
 import sys
 import tempfile
 
@@ -1188,6 +1189,26 @@ async def repl(app: App, plain: bool, session_id: str | None) -> None:
     if not plain:
         disposers = _install_live_display(app, color=app._color)
 
+    # F-Ctrl+C 可中断：SIGINT handler 里的取消是线程安全的
+    # （call_soon_threadsafe 投递到 loop）。运行中 → 取消当前 turn；
+    # 空闲 → 恢复默认行为正常退出。
+    loop = asyncio.get_running_loop()
+    prev_sigint = signal.getsignal(signal.SIGINT)
+
+    def _sigint_handler(signum, frame) -> None:
+        task = turn_task
+        if task is not None and not task.done():
+            loop.call_soon_threadsafe(task.cancel)
+            loop.call_soon_threadsafe(
+                lambda: print("\n（正在中断本次运行…）")
+            )
+            return
+        # 空闲：恢复默认 handler 并自投递 SIGINT → 走原有退出路径
+        signal.signal(signal.SIGINT, prev_sigint)
+        os.kill(os.getpid(), signal.SIGINT)
+
+    signal.signal(signal.SIGINT, _sigint_handler)
+
     commands = {
         "/help": lambda: _HELP,
         "/tools": app.cmd_tools,
@@ -1344,7 +1365,7 @@ async def repl(app: App, plain: bool, session_id: str | None) -> None:
 _HELP = """可用命令:
   /help      显示本帮助
   /tools     列出装载的工具
-  /plugins   列出装载的插件（名称/版本/内置或外部/工具清单）
+  /plugins   插件清单；/plugins on|off <name> 运行时启停（写回 plugins.json）
   /mcp       MCP server 状态表；/mcp on|off <server> 运行时启停
   /skills    技能清单（名称/简述/来源）；/skills refresh 热刷新
   /permissions 审批策略（auto/strict/off）；/permissions clear 清"同类允许"记忆
@@ -1355,8 +1376,9 @@ _HELP = """可用命令:
   /model     查看/切换模型（无参列出；/model <配置名> 切换并记为启动配置，重启生效）
   /model add 新增模型配置（填 api-key/url/模型名，测通后保存，密钥写入核心 .env）
   /agents    查看已加载的 AGENTS.md 项目须知
+  /stop      中断当前正在运行的回合（Ctrl+C 同效）
   /clear     开新会话
-  /exit      退出"""
+  /exit      退出（空闲时 Ctrl+C 同效；运行中第一次 Ctrl+C = 中断当前回合）"""
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1454,7 +1476,13 @@ def main(argv: list[str] | None = None) -> None:
         asyncio.run(app.shutdown())
         return
 
-    asyncio.run(repl(app, plain=args.plain, session_id=args.session))
+    try:
+        asyncio.run(repl(app, plain=args.plain, session_id=args.session))
+    except KeyboardInterrupt:
+        pass                     # 空闲态 Ctrl+C：repl 内同步清理已完成，这里安静退出
+    finally:
+        # 异常退出路径的异步收尾兜底（新循环补跑，幂等）
+        asyncio.run(app.shutdown())
 
 
 if __name__ == "__main__":
