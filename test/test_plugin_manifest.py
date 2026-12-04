@@ -1,0 +1,234 @@
+"""集中清单（plugins.json）驱动装载的行为测试。
+
+覆盖：
+- load_manifest_plugins：enabled 开关、per-plugin config、未列出不装载、错名 fail loud
+- manifest_skip_set：CLI 跳过集合
+- 平铺文件发现：像插件才收（普通脚本不误入）
+- memory / tool_guards 插件的 create_plugin 工厂
+- CLI 集成：enabled=false 跳过硬编码挂载、清单 config 覆盖内置默认
+"""
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+
+from agent_framework import Context
+from agent_framework.plugins.fs_tools.plugin import FsTools
+from agent_framework.plugins.loader import (
+    PluginLoaderError,
+    discover_plugins,
+    load_manifest_plugins,
+    manifest_skip_set,
+)
+from agent_framework.memory.plugin import MemoryPlugin
+from agent_framework.tools import ToolRegistry
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+@pytest.fixture
+def plugins_root(tmp_path):
+    """模拟内置插件目录：拷真实平铺插件 + fs_tools 文件夹插件（真实现）。"""
+    root = tmp_path / "plugins"
+    root.mkdir()
+    src = Path(__file__).resolve().parents[1] / "src" / "agent_framework" / "plugins"
+    for flat in ("readonly_guards.py", "injection_guards.py"):
+        (root / flat).write_text((src / flat).read_text(encoding="utf-8"), encoding="utf-8")
+    fs_dir = root / "fs_tools"
+    fs_dir.mkdir()
+    (fs_dir / "plugin.json").write_text(
+        json.dumps({"name": "fs_tools", "version": "0.1.0", "description": "d"}),
+        encoding="utf-8",
+    )
+    (fs_dir / "plugin.py").write_text(
+        (src / "fs_tools" / "plugin.py").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    mem_dir = root / "memory"
+    mem_dir.mkdir()
+    (mem_dir / "plugin.json").write_text(
+        json.dumps({"name": "memory", "version": "0.1.0", "description": "d"}),
+        encoding="utf-8",
+    )
+    (mem_dir / "plugin.py").write_text(
+        (src / "memory" / "plugin.py").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    return root
+
+
+def make_manifest(**plugins):
+    return {"plugins": plugins}
+
+
+# ---------------------------------------------------------------------------
+# 清单驱动装载
+# ---------------------------------------------------------------------------
+
+class TestLoadManifestPlugins:
+    def test_enabled_mounted_with_config(self, plugins_root, tmp_path):
+        """enabled=true + config：装载且 config 生效（fs root 指向指定目录）。"""
+        target = tmp_path / "myws"
+        target.mkdir()
+        manifest = make_manifest(**{
+            "readonly_guards": {"enabled": True},
+            "fs_tools": {"enabled": True, "config": {"root": str(target)}},
+        })
+
+        mounted, skipped, failed = load_manifest_plugins(plugins_root, manifest)
+
+        assert [lp.manifest.name for lp in mounted] == ["readonly_guards", "fs_tools"]
+        assert skipped == []
+        assert failed == []
+        # config 生效：fs 工具的沙箱根 = manifest 指定目录
+        fs = next(lp.plugin for lp in mounted if lp.manifest.name == "fs_tools")
+        run_write(fs, target, "hit.txt")
+        assert (target / "hit.txt").exists()
+
+    def test_disabled_skipped(self, plugins_root):
+        manifest = make_manifest(**{
+            "readonly_guards": {"enabled": False},
+            "injection_guards": {"enabled": False},
+        })
+
+        mounted, skipped, _ = load_manifest_plugins(plugins_root, manifest)
+
+        assert mounted == []
+        assert set(skipped) == {"readonly_guards", "injection_guards"}
+
+    def test_unlisted_plugins_not_mounted(self, plugins_root):
+        """未列出的插件不装载（显式管理，不让 discovery 全自动上）。"""
+        manifest = make_manifest(**{"readonly_guards": {"enabled": True}})
+
+        mounted, _, _ = load_manifest_plugins(plugins_root, manifest)
+
+        assert [lp.manifest.name for lp in mounted] == ["readonly_guards"]
+
+    def test_unknown_name_fails_loud(self, plugins_root):
+        """清单列了但目录不存在：fail loud（防配置写错静默失效）。"""
+        manifest = make_manifest(**{"no_such_plugin": {"enabled": True}})
+
+        with pytest.raises(PluginLoaderError, match="不存在"):
+            load_manifest_plugins(plugins_root, manifest)
+
+    def test_factory_error_goes_to_failed(self, plugins_root):
+        """工厂抛错（如 memory 不支持的后端）：进 failed 列表，不炸整批。"""
+        manifest = make_manifest(**{
+            "readonly_guards": {"enabled": True},
+            "memory": {"enabled": True, "config": {"backend": "cognee"}},
+        })
+
+        _, _, failed = load_manifest_plugins(plugins_root, manifest)
+
+        assert any(name == "memory" and "jsonl" in reason for name, reason in failed)
+
+
+def run_write(fs_plugin, target_dir, name):
+    """借 fs 插件写文件验证 root 是否指向 manifest 指定目录。"""
+    async def go():
+        return await fs_plugin.write_file({"path": name, "content": "x"})
+
+    return asyncio.run(go())
+
+
+# ---------------------------------------------------------------------------
+# 平铺文件发现（像插件才收）
+# ---------------------------------------------------------------------------
+
+class TestFlatDiscovery:
+    def test_real_flat_plugins_discovered(self, plugins_root):
+        names = {m.name for m in discover_plugins(plugins_root)}
+        assert {"readonly_guards", "injection_guards"} <= names
+
+    def test_plain_script_not_discovered(self, tmp_path):
+        """普通脚本（无 setup/create_plugin/PLUGIN）不误入候选。"""
+        (tmp_path / "loose_file.py").write_text("x=1", encoding="utf-8")
+        (tmp_path / "real_plugin.py").write_text(
+            "class P:\n    name='p'\n    version='1'\n    def setup(self, ctx):\n        return lambda: None\n",
+            encoding="utf-8",
+        )
+        names = [m.name for m in discover_plugins(tmp_path)]
+        assert names == ["real_plugin"]
+
+
+# ---------------------------------------------------------------------------
+# skip 集合与插件工厂
+# ---------------------------------------------------------------------------
+
+class TestSkipSet:
+    def test_skip_set_from_manifest(self):
+        m = make_manifest(**{
+            "a": {"enabled": True},
+            "b": {"enabled": False},
+            "c": {},                            # 无 enabled 字段 = 默认 true
+        })
+        assert manifest_skip_set(m) == {"b"}
+
+    def test_empty_manifest(self):
+        assert manifest_skip_set(None) == set()
+        assert manifest_skip_set({}) == set()
+
+
+class TestFactories:
+    def test_memory_factory_via_loader(self, tmp_path):
+        """memory 插件走 loader 全链路：清单 → create_plugin → 装载 → 工具注册。"""
+        store = tmp_path / "mem.jsonl"
+        root = tmp_path / "plugins"
+        (root / "memory").mkdir(parents=True)
+        (root / "memory" / "plugin.json").write_text(
+            json.dumps({"name": "memory", "version": "0.1.0", "description": "d"}),
+            encoding="utf-8",
+        )
+        (root / "memory" / "plugin.py").write_text(
+            "from agent_framework.memory import JsonlMemory, MemoryPlugin\n"
+            "def create_plugin(config):\n"
+            "    kwargs = {k: v for k, v in config.items() if k in ('auto_remember', 'auto_recall', 'recall_top_k', 'max_context_chars')}\n"
+            "    return MemoryPlugin(JsonlMemory(config.get('store', 'memory/mem.jsonl')), **kwargs)\n",
+            encoding="utf-8",
+        )
+        manifest = make_manifest(**{
+            "memory": {"enabled": True, "config": {"backend": "jsonl", "store": str(store)}},
+        })
+        mounted, _, failed = load_manifest_plugins(root, manifest)
+
+        assert not failed
+        assert len(mounted) == 1
+
+        ctx = Context()
+        registry = ToolRegistry(ctx)
+        ctx.set_service("tools", registry)
+
+        class P:
+            def build(self):
+                return ""
+
+            def set_context_section(self, t):
+                pass
+
+        ctx.set_service("system_prompt", P())
+        mounted[0].plugin.setup(ctx)
+        assert "memory_search" in {t["function"]["name"] for t in registry.schema()}
+
+        # 后端按 manifest 的 store 初始化：remember 后落盘到指定路径
+        run(mounted[0].plugin._backend.remember("落盘验证"))
+        assert store.exists()
+        assert "落盘验证" in store.read_text(encoding="utf-8")
+
+    def test_tool_guards_factory_from_json_rules(self):
+        """rules 只支持 allow/deny/ask（回调无法 JSON 化）。"""
+        import subprocess
+        import sys
+
+        code = (
+            "import sys; sys.path.insert(0, r'F:\\pycharmproject\\Agent\\deepseek-harness-python\\src')\n"
+            "from agent_framework.plugins.loader import load_plugin\n"
+            "import agent_framework.plugins.tool_guards.plugin as m\n"
+            "p = m.create_plugin({'rules': {'run_command': 'deny', 'x': 'callback'}})\n"
+            "assert p._rules == {'run_command': 'deny'}\n"
+            "print('OK')\n"
+        )
+        r = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, timeout=30
+        )
+        assert "OK" in r.stdout, r.stderr

@@ -146,7 +146,11 @@ class LoadedPlugin:
 # ---------------------------------------------------------------------------
 
 def discover_plugins(root: str | Path) -> list[PluginManifest]:
-    """扫描 root 下所有"含 plugin.json 的一级子目录"，返回清单列表。
+    """扫描 root 下所有插件，返回清单列表。
+
+    两种形态：
+    - 文件夹插件：``<name>/plugin.json``（清单必填）
+    - 平铺文件插件：``<name>.py``（自动合成清单：name=stem，version=0.0.0）
 
     - 坏清单 fail loud（一个插件坏不掩盖，直接抛错让使用者知道）；
     - ``enabled=false`` 的目录仍被返回（调用方据此显示"已禁用"，方便排障）。
@@ -158,6 +162,23 @@ def discover_plugins(root: str | Path) -> list[PluginManifest]:
     for child in sorted(root.iterdir()):
         if child.is_dir() and (child / MANIFEST_FILENAME).is_file():
             manifests.append(PluginManifest.load(child))
+        elif child.is_file() and child.suffix == ".py" and child.stem not in ("__init__",):
+            # 平铺文件插件：内容预检（长得像插件才收——有 setup/create_plugin/PLUGIN），
+            # 普通脚本（如随手放的工具脚本）不误入候选
+            try:
+                text = child.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if not ("def setup" in text or "create_plugin" in text or "PLUGIN" in text):
+                continue
+            # 平铺文件插件：合成清单（name=stem）
+            manifests.append(PluginManifest(
+                name=child.stem,
+                version="0.0.0",
+                description="平铺插件（自动发现）",
+                source_dir=root,
+                entry=child.name,
+            ))
     return manifests
 
 
@@ -253,13 +274,19 @@ def _resolve_plugin_object(module: Any, config: dict) -> Plugin:
     return plugin
 
 
-def load_plugin(plugin_dir: str | Path, config: dict | None = None) -> LoadedPlugin:
-    """装载一个插件目录：读清单 → 加载入口 → 解析插件对象。
+def load_plugin(plugin_dir_or_manifest: "str | Path | PluginManifest", config: dict | None = None) -> LoadedPlugin:
+    """装载一个插件：读清单 → 加载入口 → 解析插件对象。
+
+    参数既可以是插件目录路径（内部读 plugin.json），也可以是
+    已解析的 PluginManifest（如平铺插件由 discover 合成，无实体清单文件）。
 
     ``config`` 是宿主注入给插件工厂的运行配置（workspace / sessions_dir 等），
     插件自行取用需要的字段；内置/无参插件忽略它。
     """
-    manifest = PluginManifest.load(plugin_dir)
+    if isinstance(plugin_dir_or_manifest, PluginManifest):
+        manifest = plugin_dir_or_manifest
+    else:
+        manifest = PluginManifest.load(plugin_dir_or_manifest)
     module = _load_entry_module(manifest)
     plugin = _resolve_plugin_object(module, config or {})
     return LoadedPlugin(manifest=manifest, plugin=plugin)
@@ -280,10 +307,69 @@ def load_plugins(
         if not manifest.enabled:
             continue
         try:
-            loaded.append(load_plugin(manifest.source_dir, config))
+            loaded.append(load_plugin(manifest, config))
         except PluginLoaderError as exc:
             failed.append((manifest.name, str(exc)))
     return loaded, failed
+
+
+def manifest_skip_set(manifest: dict | None) -> set[str]:
+    """集中清单 → 应跳过硬编码挂载的插件名集合（enabled=false 的那些）。"""
+    entries = (manifest or {}).get("plugins") or {}
+    return {
+        name
+        for name, entry in entries.items()
+        if isinstance(entry, dict) and not entry.get("enabled", True)
+    }
+
+
+def load_manifest_plugins(
+    plugins_dir: str | Path,
+    manifest: dict | None,
+    global_config: dict | None = None,
+) -> tuple[list[LoadedPlugin], list[str], list[tuple[str, str]]]:
+    """集中清单（plugins.json）驱动装载——"改一个布尔启停插件"的实现。
+
+    契约::
+
+        {"plugins": {
+            "fs_tools":  {"enabled": true,  "config": {"root": "workspace"}},
+            "memory":    {"enabled": true,  "config": {"backend": "jsonl",
+                                                     "store": "memory/mem.jsonl"}},
+            "tool_guards": {"enabled": false}
+        }}
+
+    - ``enabled=true`` 且插件目录存在 → 装载（config = 全局 config 逐项覆盖 per-plugin config）；
+    - ``enabled=false`` → 跳过（skipped 列表，供 CLI 显示"已禁用"）；
+    - 清单里**未列出**的插件不装载（显式管理，不让 discovery 全自动上）；
+    - 清单列了但插件目录不存在 → fail loud（错名防护，防止配置写错静默失效）。
+
+    返回 (mounted, skipped, failed)。
+    """
+    entries = (manifest or {}).get("plugins") or {}
+    by_name = {m.name: m for m in discover_plugins(plugins_dir)}
+
+    mounted: list[LoadedPlugin] = []
+    skipped: list[str] = []
+    failed: list[tuple[str, str]] = []
+
+    for name, entry in entries.items():
+        if name not in by_name:
+            raise PluginLoaderError(
+                f"plugins.json 里的插件 {name!r} 在 {plugins_dir} 中不存在"
+                "（检查插件名拼写/目录是否在 plugins 目录下）"
+            )
+        if not isinstance(entry, dict):
+            raise PluginLoaderError(f"plugins.json 里 {name!r} 的条目必须是 JSON 对象")
+        if not entry.get("enabled", True):
+            skipped.append(name)
+            continue
+        config = {**(global_config or {}), **(entry.get("config") or {})}
+        try:
+            mounted.append(load_plugin(by_name[name], config))
+        except Exception as exc:  # 工厂/入口任何失败都隔离进 failed，不炸整批
+            failed.append((name, f"{type(exc).__name__}: {exc}"))
+    return mounted, skipped, failed
 
 
 __all__ = [
@@ -295,4 +381,6 @@ __all__ = [
     "discover_plugins",
     "load_plugin",
     "load_plugins",
+    "manifest_skip_set",
+    "load_manifest_plugins",
 ]

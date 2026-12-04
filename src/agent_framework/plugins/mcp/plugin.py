@@ -580,3 +580,11 @@ class McpTools:
             return text
 
         return call
+
+
+def create_plugin(config: dict):
+    """清单驱动工厂：config.servers_path = mcp_servers.json 路径。"""
+    servers_path = config.get("servers_path")
+    if not servers_path:
+        raise ValueError("mcp 插件需要 config.servers_path（指向 mcp_servers.json）")
+    return McpTools(servers_path)

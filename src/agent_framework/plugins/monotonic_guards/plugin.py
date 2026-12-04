@@ -58,3 +58,14 @@ class MonotonicGuards:
             return reason  # 拒绝即终止瀑布，下游无法再放行
 
         return await next_fn(payload)
+
+
+def create_plugin(config: dict):
+    """清单驱动工厂：config.policies = [[工具名, 动作], ...]（动作: allow/deny/ask）。"""
+    from agent_framework.guards import PRE_EXECUTE, POST_EXECUTE  # noqa: F401
+
+    pairs = []
+    for item in config.get("policies") or []:
+        if isinstance(item, (list, tuple)) and len(item) == 2:
+            pairs.append((str(item[0]), str(item[1])))
+    return MonotonicGuards(tuple(pairs))

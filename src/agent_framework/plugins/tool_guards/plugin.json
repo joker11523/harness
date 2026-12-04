@@ -1,0 +1,9 @@
+{
+  "name": "tool_guards",
+  "version": "0.1.0",
+  "description": "工具守卫：pre/post 瀑布决策（规则仅支持 allow/deny/ask；审批回调由宿主注入）",
+  "entry": "plugin.py",
+  "enabled": false,
+  "author": "harness",
+  "assets": []
+}

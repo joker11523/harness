@@ -110,3 +110,24 @@ class MemoryCoreBackend:
     def _isolation_dict(self) -> dict[str, str]:
         """去掉 None 的隔离参数（避免显式传 None 覆盖默认桶）。"""
         return {k: v for k, v in self._isolation.items() if v}
+
+
+def create_plugin(config: dict):
+    """清单驱动工厂：TencentDB 后端 + MemoryPlugin 装配。
+
+    config: endpoint/api_key/service_id/session_id/team_id/agent_id/user_id/sdk_path
+    （均可选；缺省走本地 8420 与 default 桶。需要 docker start tdai-memory-core）
+    """
+    from agent_framework.memory import MemoryPlugin
+
+    backend = MemoryCoreBackend(
+        endpoint=config.get("endpoint", "http://127.0.0.1:8420"),
+        api_key=config.get("api_key", "local"),
+        service_id=config.get("service_id", "default"),
+        session_id=config.get("session_id", "agent-framework"),
+        team_id=config.get("team_id"),
+        agent_id=config.get("agent_id"),
+        user_id=config.get("user_id"),
+        sdk_path=config.get("sdk_path"),
+    )
+    return MemoryPlugin(backend)

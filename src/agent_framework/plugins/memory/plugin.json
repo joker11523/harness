@@ -1,0 +1,12 @@
+{
+  "name": "memory",
+  "version": "0.1.0",
+  "description": "长期记忆插件（jsonl 基线后端）：开轮召回注入、闭轮沉淀、memory_search 工具",
+  "entry": "plugin.py",
+  "enabled": true,
+  "author": "harness",
+  "tools": [
+    "memory_search"
+  ],
+  "assets": []
+}

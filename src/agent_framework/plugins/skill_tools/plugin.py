@@ -312,3 +312,10 @@ class SkillTools:
                 "required": ["name", "file"],
             },
         )
+
+
+def create_plugin(config: dict):
+    """清单驱动工厂：config.skills_dirs = 技能目录列表（不存在的目录跳过）。"""
+    from pathlib import Path as _Path
+    dirs = [_Path(d) for d in (config.get("skills_dirs") or []) if _Path(d).is_dir()]
+    return SkillTools(dirs)

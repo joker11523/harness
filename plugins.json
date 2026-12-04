@@ -1,0 +1,19 @@
+{
+  "plugins": {
+    "fs_tools":          { "enabled": true,  "config": { "root": "workspace" } },
+    "shell_tools":       { "enabled": true,  "config": { "root": "workspace" } },
+    "memory":            { "enabled": true,  "config": { "backend": "jsonl", "store": "memory/mem.jsonl" } },
+    "readonly_guards":   { "enabled": true },
+    "injection_guards":  { "enabled": true },
+    "tool_guards":       { "enabled": false, "config": { "rules": { "run_command": "deny" } } },
+    "mcp":               { "enabled": false, "config": { "servers_path": "mcp_servers.json" } },
+    "memory_core":       { "enabled": false },
+    "skill_tools":       { "enabled": false, "config": { "skills_dirs": [] } },
+    "monotonic_guards":  { "enabled": true },
+    "repeat_tool_reminder": { "enabled": true },
+    "budget_reminder":   { "enabled": true },
+    "web_tools":         { "enabled": true },
+    "rag_tools":         { "enabled": false },
+    "db_tools":          { "enabled": false }
+  }
+}

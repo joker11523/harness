@@ -98,3 +98,11 @@ class InjectionGuards:
 
 
 __all__ = ["InjectionGuards", "find_injection_issues"]
+
+
+def create_plugin(config: dict):
+    """清单驱动工厂：config.enabled / config.audit。"""
+    return InjectionGuards(
+        enabled=bool(config.get("enabled", True)),
+        audit=bool(config.get("audit", True)),
+    )

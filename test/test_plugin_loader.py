@@ -26,9 +26,9 @@ from agent_framework.tools import ToolRegistry, ToolSpec
 
 BUILTIN_PLUGINS_DIR = Path(__file__).resolve().parents[1] / "src" / "agent_framework" / "plugins"
 BUILTIN_NAMES = [
-    "fs_tools", "shell_tools", "web_tools", "search_tools", "mcp",
-    "memory_core", "monotonic_guards", "repeat_tool_reminder", "skill_tools",
-    "db_tools",
+    "fs_tools", "shell_tools", "web_tools", "mcp",
+    "memory_core", "memory", "monotonic_guards", "repeat_tool_reminder",
+    "skill_tools", "db_tools", "rag_tools", "budget_reminder", "tool_guards",
 ]
 
 

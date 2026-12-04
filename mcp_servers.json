@@ -12,9 +12,23 @@
       "args": ["-y", "@modelcontextprotocol/server-memory"]
     },
     "rea": {
-      "enabled": true,
+      "enabled": false,
       "command": "cmd.exe",
       "args": ["/d", "/c", "npx", "-y", "rea-agents@6.5.0", "mcp"]
+    },
+    "playwright-search": {
+      "enabled": false,
+      "command": "npx",
+      "args": [
+        "--yes",
+        "@playwright/mcp@0.0.75",
+        "--console-level",
+        "debug",
+        "--output-mode",
+        "file",
+        "--output-dir",
+        "C:\\Users\\dell\\.local\\share\\TeleAgent\\playwright-mcp"
+      ]
     }
   }
 }

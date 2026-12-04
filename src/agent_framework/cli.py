@@ -68,12 +68,13 @@ from agent_framework.plugins.host import PluginHost
 from agent_framework.plugins.loader import (
     PluginLoaderError,
     PluginManifest,
+    load_manifest_plugins,
     load_plugins,
+    manifest_skip_set,
 )
 from agent_framework.plugins.mcp import McpConfigError, McpTools
 from agent_framework.plugins.readonly_guards import ReadOnlyGuards
 from agent_framework.plugins.repeat_tool_reminder import RepeatToolReminder
-from agent_framework.plugins.search_tools import BrowserSearchTools
 from agent_framework.plugins.shell_tools import ShellTools
 from agent_framework.plugins.skill_tools import SkillTools
 from agent_framework.plugins.web_tools import WebTools
@@ -320,6 +321,7 @@ class App:
         db_sources_file: Path | None = None,
         db_permissions_file: Path | None = None,
         mcp_config_file: Path | None = None,
+        plugins_manifest: Path | None = None,
         color: bool = True,
         web_search: bool = True,
     ) -> None:
@@ -373,42 +375,54 @@ class App:
         self._pending_plugins = []  # 外部插件（待异步装载，repl/run_once 开场执行）
         self._pending_async: list = []  # 内置的异步插件（如 web_search 要起浏览器）
         self._load_warnings: list[str] = []
-        # web_search：驱动真实浏览器搜索（默认必应）。它与 web_fetch 互补——
-        # web_fetch 只能抓静态页，搜索引擎结果页/招聘站几乎全是动态渲染 + 反爬，
-        # 没有 web_search 时模型只能用 run_command 写 requests 脚本硬抓，必死。
-        self.search_tools: BrowserSearchTools | None = None
-        if web_search:
-            self.search_tools = BrowserSearchTools(
-                output_dir=str(Path(tempfile.gettempdir()) / "agent-framework-playwright")
-            )
-            self._pending_async.append(self.search_tools)
 
-        self._mount_builtin(FsTools(workspace))
-        self._mount_builtin(ShellTools(workspace))
-        self._mount_builtin(WebTools())
+        # E-清单管理面：plugins.json 存在时，enabled=false 的内置插件跳过挂载，
+        # enabled=true 且不在硬编码名单的插件（如 memory/tool_guards）由 loader 装载
+        self._plugins_manifest: dict | None = None
+        self._manifest_skip: set[str] = set()
+        if plugins_manifest is not None and Path(plugins_manifest).is_file():
+            try:
+                self._plugins_manifest = json.loads(
+                    Path(plugins_manifest).read_text(encoding="utf-8")
+                )
+                self._manifest_skip = manifest_skip_set(self._plugins_manifest)
+            except (OSError, json.JSONDecodeError) as exc:
+                self._load_warnings.append(f"plugins.json 解析失败，按无清单处理: {exc}")
+                self._plugins_manifest = None
+        skip = self._manifest_skip
+
+        if "fs_tools" not in skip:
+            self._mount_builtin(FsTools(self._manifest_config("fs_tools", "root", workspace)))
+        if "shell_tools" not in skip:
+            self._mount_builtin(ShellTools(self._manifest_config("shell_tools", "root", workspace)))
+        if web_search and "web_tools" not in skip:
+            self._mount_builtin(WebTools())
         # 守卫链顺序（prev 先跑）：ReadOnlyGuards 先给只读命令打 readonly 标记，
         # ToolGuards 再按规则决策（ask → 审批服务）。两条都在时只读命令免问。
-        self.host.mount(ReadOnlyGuards(audit=False))
-        self.host.mount(
-            ToolGuards(
-                {
-                    "run_command": "ask",
-                    "write_file": "ask",
-                    "edit_file": "ask",
-                },
-                audit=False,
+        if "readonly_guards" not in skip:
+            self.host.mount(ReadOnlyGuards(audit=False))
+        if "tool_guards" not in skip:
+            self.host.mount(
+                ToolGuards(
+                    {
+                        "run_command": "ask",
+                        "write_file": "ask",
+                        "edit_file": "ask",
+                    },
+                    audit=False,
+                )
             )
-        )
-        self._mount_builtin(RepeatToolReminder())
+        if "repeat_tool_reminder" not in skip:
+            self._mount_builtin(RepeatToolReminder())
         # 探索预算提醒：线索不足时模型会无休止试探直至超时（实测 20+ 次调用），
         # 按调用数/连败数注入收束提醒（只提醒不否决，阈值依据评测 p90=10）。
         self._mount_builtin(BudgetReminder())
         self.skill_tools: SkillTools | None = None
-        if skills_dirs:
+        if skills_dirs and "skill_tools" not in skip:
             self._mount_skills(skills_dirs)
         root = Path(__file__).resolve().parents[2]
         self.mcp: McpTools | None = None
-        if mcp_config_file:
+        if mcp_config_file and "mcp" not in skip:
             self._mount_mcp(mcp_config_file)
         self.session_log: SessionLog | None = None
         self.agent: Agent | None = None
@@ -422,6 +436,33 @@ class App:
             self._mount_db_tools(db_sources_file, db_permissions_file)
         # 外部插件扫描放在 workspace/sessions_dir 就绪之后（config 要用到）
         self._collect_external_plugins(plugins_dir)
+
+        # E-清单驱动装载：清单里 enabled 且不在硬编码名单的插件（memory、tool_guards
+        # 等）由 loader 装载；失败进警告不炸启动。清单里有 config 的内置插件，
+        # 硬编码挂载处也应读 config（fs/shell 的 root）。
+        if self._plugins_manifest is not None:
+            mounted, _skipped, failed = load_manifest_plugins(
+                plugins_dir or Path(__file__).parent, self._plugins_manifest
+            )
+            for name, reason in failed:
+                self._load_warnings.append(f"plugins.json 装载失败 {name}: {reason}")
+            builtin_managed = {
+                "fs_tools", "shell_tools", "web_tools", "readonly_guards",
+                "tool_guards", "repeat_tool_reminder", "budget_reminder",
+                "skill_tools", "mcp", "monotonic_guards", "injection_guards",
+            }
+            for lp in mounted:
+                if lp.manifest.name in builtin_managed:
+                    continue  # 已由硬编码段按清单挂载
+                self.host.mount(lp.plugin)
+                self._manifests[lp.manifest.name] = lp.manifest
+
+    def _manifest_config(self, name: str, key: str, default):
+        """集中清单里某插件的某项 config（未列清单/无该项 → default）。"""
+        if self._plugins_manifest is None:
+            return default
+        entry = (self._plugins_manifest.get("plugins") or {}).get(name) or {}
+        return (entry.get("config") or {}).get(key, default)
 
     def _mount_skills(self, skills_dirs: list[Path]) -> None:
         """装载技能插件（多目录合并）；扫描容错——坏技能/重名/坏目录进警告。"""

@@ -221,3 +221,11 @@ class ReadOnlyGuards:
 
 
 __all__ = ["ReadOnlyGuards", "classify", "READONLY_FLAGS", "READONLY_EXACT", "READONLY_NOARGS"]
+
+
+def create_plugin(config: dict):
+    """清单驱动工厂：config.enabled / config.audit。"""
+    return ReadOnlyGuards(
+        enabled=bool(config.get("enabled", True)),
+        audit=bool(config.get("audit", True)),
+    )

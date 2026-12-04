@@ -322,3 +322,8 @@ class ShellTools:
                 "required": ["command"],
             },
         )
+
+
+def create_plugin(config: dict):
+    """清单驱动工厂：config.root = 工作区根（默认 workspace）。"""
+    return ShellTools(config.get("root", "workspace"))
