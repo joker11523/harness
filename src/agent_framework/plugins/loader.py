@@ -392,23 +392,32 @@ def compose_plugins_config(
 
     if not web_search:
         merged.pop("web_tools", None)
-    if not skills_dirs:
-        merged.pop("skill_tools", None)
-    else:
-        _inject("skill_tools", skills_dirs=list(skills_dirs))
-    if not mcp_config_file:
-        merged.pop("mcp", None)
-    else:
-        _inject("mcp", servers_path=mcp_config_file)
-    if not db_sources_file:
-        merged.pop("db_tools", None)
-    else:
-        _inject(
-            "db_tools",
-            db_sources_file=db_sources_file,
-            db_permissions_file=db_permissions_file,
-            workspace=workspace,
-        )
+
+    def _keep_or_inject(
+        name: str,
+        cli_value: str | list[str] | None,
+        required_key: str,
+        **inject_kwargs,
+    ) -> None:
+        """CLI 参数缺失时：清单 enabled 且 config 自带必要字段 → 用清单值保留；
+        两者都缺 → 移除（真的装不了）。CLI 参数永远优先于清单 config。"""
+        if cli_value:
+            _inject(name, **inject_kwargs)
+            return
+        entry = merged.get(name) or {}
+        if entry.get("enabled") and (entry.get("config") or {}).get(required_key):
+            _inject(name, **(entry.get("config") or {}))
+            return
+        merged.pop(name, None)
+
+    _keep_or_inject("skill_tools", skills_dirs, "skills_dirs", skills_dirs=list(skills_dirs or []))
+    _keep_or_inject("mcp", mcp_config_file, "servers_path", servers_path=mcp_config_file)
+    _keep_or_inject(
+        "db_tools", db_sources_file, "db_sources_file",
+        db_sources_file=db_sources_file,
+        db_permissions_file=db_permissions_file,
+        workspace=workspace,
+    )
     return merged
 
 

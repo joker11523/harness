@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import json
 import os
 import re
@@ -417,7 +418,16 @@ class App:
             self._load_warnings.append(f"plugins.json 装载失败 {name}: {reason}")
         for lp in mounted:
             self._manifests[lp.manifest.name] = lp.manifest
-            self.host.mount(lp.plugin)
+            if inspect.iscoroutinefunction(lp.plugin.setup):
+                # 异步 setup（如 mcp 起子进程）不能同步 mount：
+                # mcp 走既有专用通道（mount_external_plugins 里 amount + failures 警告），
+                # 其余异步插件进 _pending_async（同处消费）
+                if lp.manifest.name == "mcp":
+                    self.mcp = lp.plugin
+                else:
+                    self._pending_async.append(lp.plugin)
+            else:
+                self.host.mount(lp.plugin)
 
         # REPL 命令面引用的两个特殊插件（/mcp、/skills）从已装载集合取回；
         # 清单未启用时为 None，命令自行报"未装载"
