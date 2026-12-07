@@ -47,7 +47,7 @@ import os
 import re
 import signal
 import sys
-import tempfile
+from dotenv import load_dotenv
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -102,7 +102,7 @@ DEFAULT_SKILLS_DIR = r"C:\Users\dell\.config\TeleAgent\skills"
 # models.json：多套模型配置（启动解析 + /model 命令共用契约）
 # ---------------------------------------------------------------------------
 
-_MODELS_FILE_NAME = "models.json"
+_MODELS_FILE_NAME = ".env"
 _MODELS_CURRENT_KEY = "current"    # 启动用的配置名（/model 切换/add 时写入）
 _MODELS_PROFILES_KEY = "profiles"  # 配置名 → {base_url, api_key_env?, model, provider}
 _DEFAULT_API_KEY_ENV = "LLM_API_KEY"  # 核心层默认密钥变量名（.env 与环境变量共用）
@@ -124,54 +124,19 @@ class StartupLLM:
     notes: tuple[str, ...] = ()
 
 
-def load_models_file(path: str | Path) -> tuple[str | None, dict[str, dict]]:
-    """读 models.json → (current, profiles)；坏格式 fail loud（ValueError）。
-
-    支持两种格式：
-    - 新格式（save_models_file 落盘形态）：
-      ``{"current": "my-gw", "profiles": {"my-gw": {base_url, api_key, model, provider}}}``；
-    - 旧格式（顶层直接是 配置名→配置 的扁平结构）：自动视为 profiles
-      （current=None），下次保存升级为新格式。
-
-    规则：``current`` 指向不存在的配置名时视为 None（切换时重写，不在此报错）。
-    """
+def load_models_file(path: str | Path):
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        load_dotenv(Path(path))
     except FileNotFoundError:
-        return None, {}
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"无法解析: {exc}") from exc
-    if not isinstance(data, dict):
-        raise ValueError("顶层必须是 JSON 对象")
-    if isinstance(data.get(_MODELS_PROFILES_KEY), dict):
-        raw_profiles = data[_MODELS_PROFILES_KEY]
-        current = data.get(_MODELS_CURRENT_KEY)
-        if current is not None:
-            if not isinstance(current, str):
-                raise ValueError(f"{_MODELS_CURRENT_KEY!r} 必须是字符串（配置名）")
-            if current not in raw_profiles:
-                current = None  # 指向失效：当未指定处理（/model 切换时重写）
-    else:
-        raw_profiles = data  # 旧扁平格式：顶层即 配置名→配置
-        current = None
-    profiles: dict[str, dict] = {}
-    for name, entry in raw_profiles.items():
-        if not isinstance(entry, dict):
-            raise ValueError(f"配置 [{name}] 必须是 JSON 对象")
-        profiles[name] = entry
-    return current, profiles
+        return {}
+    profiles: dict =  {}
+    profiles["api_key"] = os.getenv("LLM_API_KEY", "")
+    profiles["model"] = os.getenv("LLM_MODEL", "")
+    profiles["base_url"] = os.getenv("LLM_BASE_URL", "")
+    profiles["provider"] = os.getenv("LLM_PROVIDER", "openai")
+    return {"gateway": profiles}
 
 
-def save_models_file(path: str | Path, current: str | None, profiles: dict[str, dict]) -> None:
-    """落盘 models.json（统一写新格式 {current, profiles}；旧扁平格式就此升级）。"""
-    Path(path).write_text(
-        json.dumps(
-            {_MODELS_CURRENT_KEY: current, _MODELS_PROFILES_KEY: profiles},
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
 
 
 def _resolve_profile_api_key(entry: dict) -> tuple[str, str | None, bool]:
@@ -205,73 +170,32 @@ def resolve_startup_llm(
     base_url_arg: str | None,
     models_file: Path,
 ) -> StartupLLM:
-    """启动模型配置解析（models.json 命中优先，显式参数单项覆盖）。
-
-    优先级（高 → 低）：
-    1. 命令行显式参数 --provider/--model/--base-url（单项覆盖）；
-    2. models.json 命中的配置（``current`` 指定；未指定且仅一套时唯一自动选中），
-       api_key 解析顺序：内联 api_key（旧格式兼容）→ api_key_env 指向的环境
-       变量 → 核心层 LLM_API_KEY（见 _resolve_profile_api_key）；
-    3. 环境变量 LLM_PROVIDER/LLM_MODEL/LLM_BASE_URL/LLM_API_KEY；
-    4. 内置默认（openai + chat-lite @ http://127.0.0.1:10000/v1）。
-
-    models.json 解析失败/无命中 → 回退 3/4（提示进 notes，不拦启动）；
-    ollama 最终缺 model/base_url、openai 非本机缺 key → 打印原因并 SystemExit(2)。
-    """
     notes: list[str] = []
     try:
-        current, profiles = load_models_file(models_file)
+        profiles = load_models_file(models_file)
     except ValueError as exc:
-        notes.append(f"[启动] ⚠ models.json 读取失败（{exc}），已忽略，改用环境变量/默认配置")
-        current, profiles = None, {}
+        notes.append(f"[启动] ⚠ 模型环境变量读取失败（{exc}")
+        profiles = {}
 
-    name: str | None = None
-    entry: dict = {}
-    if profiles:
-        if current in profiles:
-            name, entry = current, profiles[current]
-        elif len(profiles) == 1:
-            name = next(iter(profiles))
-            entry = profiles[name]
-            notes.append(f"[启动] models.json 未指定 current，唯一配置 [{name}] 自动选中")
-        else:
-            notes.append(
-                f"[启动] models.json 有 {len(profiles)} 套配置但未指定 current"
-                f"（{', '.join(profiles)}），改用环境变量/默认配置；"
-                f"REPL 里 /model <配置名> 切换后，下次启动自动使用"
-            )
+    name: str | None = "gateway"
 
+    entry = profiles.get(name, {}) if profiles else {}
     provider = (
         provider_arg
         or (entry.get("provider") if entry else None)
-        or os.environ.get("LLM_PROVIDER")
         or "openai"
     )
     model = (
         model_arg
         or (entry.get("model") if entry else None)
-        or os.environ.get("LLM_MODEL")
         or ""
     )
     base_url = (
         base_url_arg
         or (entry.get("base_url") if entry else None)
-        or os.environ.get("LLM_BASE_URL")
         or ""
     )
-    if entry:
-        api_key, key_env_name, legacy_inline = _resolve_profile_api_key(entry)
-        if legacy_inline:
-            notes.append(
-                f"[启动] ⚠ 配置 [{name}] 的 api_key 仍为内联明文（models.json）——"
-                f"建议迁移为 api_key_env + 核心 .env（/model add 自动用新格式）"
-            )
-        elif key_env_name:
-            notes.append(f"[启动] api_key ← 环境变量 {key_env_name}")
-    else:
-        # 无命中配置（文件缺失/回退链路）：直接用核心层默认密钥变量
-        api_key = os.environ.get(_DEFAULT_API_KEY_ENV, "")
-
+    api_key = entry.get("api_key") if entry else os.environ.get(_DEFAULT_API_KEY_ENV, "")
     if provider == "ollama":
         # 本地 Ollama：无需 api-key；但模型与地址必须最终有值，不设默认。
         if not model or not base_url:
@@ -281,15 +205,13 @@ def resolve_startup_llm(
                 "（或 models.json / 环境变量 LLM_MODEL / LLM_BASE_URL）"
             )
             sys.exit(2)
+
     else:
-        model = model or "chat-lite"
-        base_url = base_url or "http://127.0.0.1:10000/v1"
         if not api_key:
             host = urlparse(base_url).hostname or ""
             if host not in ("localhost", "127.0.0.1", "::1"):
                 print(
                     "缺少 key：请在核心 .env 填 LLM_API_KEY"
-                    "（或配置 api_key_env 指向的变量），"
                     "或用 --provider ollama 走本地无 key 模型"
                 )
                 sys.exit(2)
@@ -914,12 +836,10 @@ class App:
 
     # ---- models.json：多套模型配置的持久化 ----
 
-    def _load_models_config(self) -> tuple[str | None, dict[str, dict]]:
+    def _load_models_config(self):
         """读 models.json（坏格式 fail loud，由调用方转提示）。"""
         return load_models_file(self._models_file)
 
-    def _save_models_config(self, current: str | None, profiles: dict[str, dict]) -> None:
-        save_models_file(self._models_file, current, profiles)
 
     async def _test_model(
         self, base_url: str, api_key: str, model: str, provider: str = "openai"
@@ -953,7 +873,7 @@ class App:
     def _apply_model_config(self, name: str, entry: dict) -> None:
         """用一份完整配置重建 llm 服务（换 url/key/model/provider 全都生效）。"""
         base_url = str(entry.get("base_url", "")).rstrip("/")
-        api_key, _, _ = _resolve_profile_api_key(entry)  # 密钥走 api_key_env 指针，不存文件
+        api_key = entry.get("api_key")  # 密钥走 api_key_env 指针，不存文件
         model = str(entry.get("model", ""))
         provider = str(entry.get("provider", "openai"))
         self._base_url = base_url
@@ -969,58 +889,13 @@ class App:
         """/model：无参列出；/model add 新增（测通后保存并设为启动配置）；/model <名称|模型名> 切换。"""
         provider = self.ctx.get_service("llm")
         arg = arg.strip()
+        available = self._fetch_models()
         try:
-            startup_current, profiles = self._load_models_config()
+            profiles = self._load_models_config().get("profiles", {})
         except ValueError as exc:
             return f"models.json 解析失败: {exc}（文件: {self._models_file}，修复后重试）"
 
-        # ---- 新增配置：交互填写 → 测连通 → 保存并切换 ----
-        if arg == "add":
-            print("新增模型配置（ollama 无需 api-key，可留空）：")
-            name = input("  配置名称（如 my-gw / local-llama）：").strip()
-            provider = input("  provider [openai/ollama]（默认 openai）：").strip().lower() or "openai"
-            if provider not in ("openai", "ollama"):
-                return f"已取消（未知 provider: {provider}）"
-            default_url = OLLAMA_BASE_URL_EXAMPLE if provider == "ollama" else "http://127.0.0.1:10000/v1"
-            base_url = input(f"  base_url（默认 {default_url}）：").strip() or default_url
-            model = input("  模型名（如 chat-lite / llama3.1）：").strip()
-            api_key = input("  api-key（ollama 可留空）：").strip()
-            if not all((name, base_url, model)):
-                return "已取消（名称/地址/模型不能为空）"
-            if provider != "ollama" and not api_key:
-                return "已取消（openai 需要 api-key）"
-            print(f"  测试连通: {base_url} @ {model} …")
-            ok, detail = await self._test_model(base_url, api_key, model, provider)
-            if not ok:
-                return f"✗ 未通过，不保存。原因: {detail}"
-            # 密钥不进 models.json：存入核心 .env，配置里只留 api_key_env 指针
-            env_name = ""
-            if provider != "ollama" and api_key:
-                env_name = (
-                    input(f"  api-key 存入哪个 env 变量（默认 {_DEFAULT_API_KEY_ENV}，写入核心 .env）：").strip()
-                    or _DEFAULT_API_KEY_ENV
-                )
-            profiles[name] = {
-                "base_url": base_url,
-                "model": model,
-                "provider": provider,
-            }
-            if env_name:
-                profiles[name]["api_key_env"] = env_name
-                env_path = self._models_file.parent / ".env"
-                try:
-                    upsert_env_file(env_path, env_name, api_key)
-                except OSError as exc:
-                    return f"已测通，但密钥写入 {env_path} 失败: {exc}（配置未保存）"
-            self._save_models_config(name, profiles)  # 记为启动配置，下次启动自动使用
-            self._apply_model_config(name, profiles[name])
-            return (
-                f"✓ [{name}] 已保存并切换（已设为启动配置，重启自动生效）: {model} @ {base_url}\n"
-                f"  api-key 已写入 {env_path} 的 {env_name}（models.json 只留指针，不再存明文）"
-            )
-
         if not arg:
-            available = self._fetch_models()
             current = provider.model_name
             lines = [
                 f"当前模型: {current}",
@@ -1034,28 +909,17 @@ class App:
                 lines.append("（网关模型列表获取失败，可直接指定名称切换）")
             if profiles:
                 lines.append(f"已保存配置（{self._models_file.name}）:")
-                for name, entry in profiles.items():
-                    running = " ← 当前" if entry.get("model") == current and entry.get("base_url") == self._base_url else ""
-                    startup = " ← 启动配置" if name == startup_current else ""
-                    key_src = entry.get("api_key_env") or ("内联明文(旧格式)" if entry.get("api_key") else "-")
-                    lines.append(
-                        f"  - {name}: {entry.get('model')} @ {entry.get('base_url')}"
-                        f"  key←{key_src}{running}{startup}"
-                    )
-            lines.append("切换: /model <模型名|配置名>（配置切换会记为启动配置，重启生效）   新增: /model add")
+                lines.append(
+                    f"  - gateway: {profiles.get('model')} @ {profiles.get('base_url')}"
+                )
+            lines.append("切换: /model <模型名>（配置切换会记为启动配置，重启生效）  ")
             return "\n".join(lines)
 
         # ---- 切换：已保存配置 → 重建 provider 并记为启动配置；否则只换模型名 ----
-        if arg in profiles:
-            self._apply_model_config(arg, profiles[arg])
-            entry = profiles[arg]
-            try:
-                self._save_models_config(arg, profiles)
-            except OSError as exc:
-                return f"已切换到配置 [{arg}]，但启动配置写入失败: {exc}"
+        if arg in available:
+            self._apply_model_config(arg, profiles)
             return (
-                f"已切换到配置 [{arg}]: {entry.get('model')} @ {entry.get('base_url')}\n"
-                f"  已记为启动配置（{self._models_file}），重启自动生效"
+                f"已切换到模型 [{arg}]"
             )
 
         old = provider.model_name
@@ -1246,8 +1110,6 @@ async def repl(app: App, plain: bool, session_id: str | None) -> None:
                 print(f"[出错] {type(error).__name__}: {error}")
             elif plain:
                 print(f"助手> {answer}")
-            else:
-                print()
 
         # 2) 收输入（to_thread：loop 不被阻塞，turn 运行中也能读到用户输入）
         prompt = "\n你> " + ("（运行中，Ctrl+C 中断）" if turn_task else "")
@@ -1426,7 +1288,7 @@ def main(argv: list[str] | None = None) -> None:
             print(note)
         if llm.profile is not None:
             print(
-                f"[启动] 模型配置 [{llm.profile}]（models.json）: "
+                f"[启动] 模型配置 [{llm.profile}]: "
                 f"{llm.model} @ {llm.base_url}（provider {llm.provider}）"
             )
 

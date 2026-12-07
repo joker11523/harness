@@ -109,12 +109,21 @@ class TestLoadManifestPlugins:
 
         assert [lp.manifest.name for lp in mounted] == ["readonly_guards"]
 
-    def test_unknown_name_fails_loud(self, plugins_root):
-        """清单列了但目录不存在：fail loud（防配置写错静默失效）。"""
-        manifest = make_manifest(**{"no_such_plugin": {"enabled": True}})
+    def test_missing_plugin_dir_skipped_not_fatal(self, plugins_root):
+        """清单列了但插件目录不存在（被删除）：静默跳过，不阻母启动。
 
-        with pytest.raises(PluginLoaderError, match="不存在"):
-            load_manifest_plugins(plugins_root, manifest)
+        完全解耦的语义：插件是自包含单元，删了就是删了——
+        拼写错与主动删除无法区分，选择不阻母启动。
+        """
+        manifest = make_manifest(**{
+            "no_such_plugin": {"enabled": True},
+            "readonly_guards": {"enabled": True},
+        })
+
+        mounted, skipped, _ = load_manifest_plugins(plugins_root, manifest)
+
+        assert "no_such_plugin" in skipped            # 缺失的进跳过列表
+        assert [lp.manifest.name for lp in mounted] == ["readonly_guards"]  # 其余照常
 
     def test_factory_error_goes_to_failed(self, plugins_root):
         """工厂抛错（如 memory 不支持的后端）：进 failed 列表，不炸整批。"""

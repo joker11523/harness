@@ -25,11 +25,6 @@ from agent_framework.plugins.loader import (
 from agent_framework.tools import ToolRegistry, ToolSpec
 
 BUILTIN_PLUGINS_DIR = Path(__file__).resolve().parents[1] / "src" / "agent_framework" / "plugins"
-BUILTIN_NAMES = [
-    "fs_tools", "shell_tools", "web_tools", "mcp",
-    "memory_core", "memory", "monotonic_guards", "repeat_tool_reminder",
-    "skill_tools", "db_tools", "rag_tools", "budget_reminder", "tool_guards",
-]
 
 
 def _make_plugin_dir(root: Path, name: str, entry_code: str,
@@ -268,13 +263,19 @@ def test_mount_loaded_plugin_registers_tools(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_builtin_manifests_all_valid():
-    for name in BUILTIN_NAMES:
-        m = PluginManifest.load(BUILTIN_PLUGINS_DIR / name)
-        assert m.name == name, f"内置插件 {name} 清单 name 应与目录一致"
-        assert m.version and m.description
+    """内置插件目录动态校验（增删插件无需改测试）。
+
+    平铺 .py（如 readonly_guards.py）由 discover 合成清单，也纳入校验。
+    """
+    manifests = discover_plugins(BUILTIN_PLUGINS_DIR)
+    assert manifests, "内置插件目录不应为空"
+    for m in manifests:
+        assert m.name and m.version, f"{m.source_dir} 清单字段缺失"
+        assert (m.source_dir / m.entry).is_file(), f"{m.name} 的入口文件缺失"
 
 
 def test_builtin_entry_files_exist():
-    for name in BUILTIN_NAMES:
-        m = PluginManifest.load(BUILTIN_PLUGINS_DIR / name)
-        assert (m.source_dir / m.entry).is_file(), f"{name} 的入口文件缺失"
+    """同上：入口文件存在性动态校验（与 discover 结果一致）。"""
+    manifests = discover_plugins(BUILTIN_PLUGINS_DIR)
+    for m in manifests:
+        assert (m.source_dir / m.entry).is_file(), f"{m.name} 的入口文件缺失"

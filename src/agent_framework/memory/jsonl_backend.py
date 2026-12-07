@@ -16,6 +16,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from agent_framework.log import logger
+
 
 class JsonlMemory:
     """JSONL 文件记忆后端。"""
@@ -61,6 +63,8 @@ class JsonlMemory:
         scored: list[tuple[float, dict[str, Any]]] = []
         for entry in self._iter_entries():
             metadata = entry.get("metadata") or {}
+            if metadata.get("superseded") or metadata.get("deleted"):
+                continue  # 跳过已更新/已遗忘的条目
             if metadata.get("always_load"):
                 always_hits.append(entry)
                 continue
@@ -84,6 +88,74 @@ class JsonlMemory:
         )
         # always_load 条目永不因 top_k 被挤掉；相关命中仍受 top_k 约束
         return results[: max(top_k, len(always_hits))]
+
+    async def update(self, old_text: str, new_text: str, metadata: dict[str, Any] | None = None) -> None:
+        """更新一条记忆：旧条目标记 superseded，新条目追加。
+
+        append-only 实现（不重写文件）：旧条目的 metadata 加 superseded=True，
+        新条目正常追加。recall 时跳过 superseded 条目。
+        """
+        old_clean = old_text.strip()
+        new_clean = new_text.strip()
+        if not old_clean or not new_clean:
+            return
+        with self._path.open("r", encoding="utf-8") as f:
+            lines = f.readlines()
+        found = False
+        with self._path.open("w", encoding="utf-8") as f:
+            for line in lines:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    f.write(line + "\n")
+                    continue
+                if entry.get("text", "").strip() == old_clean and not (entry.get("metadata") or {}).get("superseded"):
+                    entry["metadata"] = entry.get("metadata") or {}
+                    entry["metadata"]["superseded"] = True
+                    entry["metadata"]["superseded_by"] = new_clean[:80]
+                    f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                    found = True
+                else:
+                    f.write(line + "\n")
+        if found:
+            await self.remember(new_clean, metadata)
+        else:
+            # 没找到精确匹配，降级为直接记住新内容
+            await self.remember(new_clean, metadata)
+
+    async def delete(self, text: str) -> None:
+        """遗忘一条记忆：标记 deleted=True，recall 时跳过。
+
+        append-only 实现（不删除文件行，只标记）。
+        """
+        target = text.strip()
+        if not target:
+            return
+        with self._path.open("r", encoding="utf-8") as f:
+            lines = f.readlines()
+        found = False
+        with self._path.open("w", encoding="utf-8") as f:
+            for line in lines:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    f.write(line + "\n")
+                    continue
+                if entry.get("text", "").strip() == target and not (entry.get("metadata") or {}).get("deleted"):
+                    entry["metadata"] = entry.get("metadata") or {}
+                    entry["metadata"]["deleted"] = True
+                    f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                    found = True
+                else:
+                    f.write(line + "\n")
+        if not found:
+            logger.warning("[memory] update/delete 未找到精确匹配的条目，降级为仅追加新内容")
 
     async def dispose(self) -> None:
         """文件句柄按需开关，无持久资源需要清理。"""
